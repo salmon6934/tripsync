@@ -13,7 +13,7 @@ const setCalls: any[] = [];
 
 function makeBuilder() {
   const builder: any = {};
-  const chain = ['from', 'where', 'limit', 'orderBy', 'offset', 'innerJoin', 'returning'];
+  const chain = ['from', 'where', 'limit', 'orderBy', 'offset', 'innerJoin', 'groupBy', 'returning'];
   for (const m of chain) builder[m] = vi.fn(() => builder);
   builder.values = vi.fn((arg: any) => {
     valuesCalls.push(arg);
@@ -35,24 +35,30 @@ const mockSelect = vi.fn((..._args: any[]) => makeBuilder());
 const mockUpdate = vi.fn((..._args: any[]) => makeBuilder());
 const mockDelete = vi.fn((..._args: any[]) => makeBuilder());
 
-vi.mock('../db/index.js', () => ({
-  db: {
+vi.mock('../db/index.js', () => {
+  const dbMock: any = {
     insert: (...args: any[]) => mockInsert(...args),
     select: (...args: any[]) => mockSelect(...args),
     update: (...args: any[]) => mockUpdate(...args),
     delete: (...args: any[]) => mockDelete(...args),
-  },
-}));
+  };
+  dbMock.transaction = (cb: any) => cb(dbMock);
+  return { db: dbMock };
+});
 
 vi.mock('../db/schema.js', () => ({
   expenses: {
     id: 'expenses.id',
     tripId: 'expenses.trip_id',
+    amountMinor: 'expenses.amount_minor',
     deletedAt: 'expenses.deleted_at',
   },
   expenseSplits: {
     id: 'expense_splits.id',
     expenseId: 'expense_splits.expense_id',
+    userId: 'expense_splits.user_id',
+    paidMinor: 'expense_splits.paid_minor',
+    owedMinor: 'expense_splits.owed_minor',
   },
   settlements: {
     id: 'settlements.id',
@@ -67,6 +73,7 @@ vi.mock('../db/schema.js', () => ({
 const mockGetMembers = vi.fn();
 vi.mock('./trip.service.js', () => ({
   getMembers: (...args: any[]) => mockGetMembers(...args),
+  getTripCurrency: vi.fn().mockResolvedValue('INR'),
 }));
 
 vi.mock('./activity-feed.service.js', () => ({
@@ -363,17 +370,14 @@ describe('Expense Service — persistence', () => {
 
   describe('getTripSummary — balances', () => {
     it('reduces a member net balance by exactly the partial settlement amount', async () => {
-      // One expense: user-1 paid 10000, owed 5000 each -> A:+5000, B:-5000
-      resultQueue.push([{ id: 'exp-1', tripId: 'trip-1', amountMinor: 10000, deletedAt: null }]); // active expenses
+      resultQueue.push([{ totalMinor: 10000 }]);
       resultQueue.push([
-        { userId: 'user-1', owedMinor: 5000, paidMinor: 10000 },
-        { userId: 'user-2', owedMinor: 5000, paidMinor: 0 },
-      ]); // splits for exp-1
-
-      // Partial settlement: user-2 pays user-1 3000.
+        { userId: 'user-1', netMinor: 5000 },
+        { userId: 'user-2', netMinor: -5000 },
+      ]);
       resultQueue.push([
         { fromUserId: 'user-2', toUserId: 'user-1', amountMinor: 3000 },
-      ]); // settlements
+      ]);
 
       const summary = await getTripSummary('trip-1');
       expect(summary.totalMinor).toBe(10000);
@@ -479,11 +483,10 @@ describe('Expense Service — balances & settlement computation', () => {
 
   it('getBalances computes net = paid - owed per member, folding settlements', () => {
     return (async () => {
-      // One expense: user-1 paid 10000, each owes 5000 -> +5000 / -5000.
-      resultQueue.push([{ id: 'exp-1', tripId: 'trip-1', amountMinor: 10000, deletedAt: null }]);
+      resultQueue.push([{ totalMinor: 10000 }]);
       resultQueue.push([
-        { userId: 'user-1', owedMinor: 5000, paidMinor: 10000 },
-        { userId: 'user-2', owedMinor: 5000, paidMinor: 0 },
+        { userId: 'user-1', netMinor: 5000 },
+        { userId: 'user-2', netMinor: -5000 },
       ]);
       resultQueue.push([]); // no settlements
 
@@ -494,10 +497,10 @@ describe('Expense Service — balances & settlement computation', () => {
   });
 
   it('computeSettlements suggests the minimal transaction to clear balances', async () => {
-    resultQueue.push([{ id: 'exp-1', tripId: 'trip-1', amountMinor: 10000, deletedAt: null }]);
+    resultQueue.push([{ totalMinor: 10000 }]);
     resultQueue.push([
-      { userId: 'user-1', owedMinor: 5000, paidMinor: 10000 },
-      { userId: 'user-2', owedMinor: 5000, paidMinor: 0 },
+      { userId: 'user-1', netMinor: 5000 },
+      { userId: 'user-2', netMinor: -5000 },
     ]);
     resultQueue.push([]); // no settlements
 
@@ -508,10 +511,10 @@ describe('Expense Service — balances & settlement computation', () => {
   });
 
   it('getTripSummary includes total, per-member balances, and suggested settlements', async () => {
-    resultQueue.push([{ id: 'exp-1', tripId: 'trip-1', amountMinor: 10000, deletedAt: null }]);
+    resultQueue.push([{ totalMinor: 10000 }]);
     resultQueue.push([
-      { userId: 'user-1', owedMinor: 5000, paidMinor: 10000 },
-      { userId: 'user-2', owedMinor: 5000, paidMinor: 0 },
+      { userId: 'user-1', netMinor: 5000 },
+      { userId: 'user-2', netMinor: -5000 },
     ]);
     resultQueue.push([]); // no settlements
 
@@ -523,30 +526,27 @@ describe('Expense Service — balances & settlement computation', () => {
   });
 
   it('recording the suggested settlements zeros every balance (4 members)', async () => {
-    // Expense A: user-1 paid 20000, 4 members owe 5000 each.
-    //   -> user-1 +15000, others -5000 each.
-    resultQueue.push([{ id: 'exp-1', tripId: 'trip-1', amountMinor: 20000, deletedAt: null }]);
+    resultQueue.push([{ totalMinor: 20000 }]);
     resultQueue.push([
-      { userId: 'user-1', owedMinor: 5000, paidMinor: 20000 },
-      { userId: 'user-2', owedMinor: 5000, paidMinor: 0 },
-      { userId: 'user-3', owedMinor: 5000, paidMinor: 0 },
-      { userId: 'user-4', owedMinor: 5000, paidMinor: 0 },
+      { userId: 'user-1', netMinor: 15000 },
+      { userId: 'user-2', netMinor: -5000 },
+      { userId: 'user-3', netMinor: -5000 },
+      { userId: 'user-4', netMinor: -5000 },
     ]);
     resultQueue.push([]); // no settlements yet
 
     const suggested = await computeSettlements('trip-1');
-    // 3 debtors -> at most 3 transactions, all flowing to the sole creditor.
     expect(suggested.length).toBeLessThanOrEqual(3);
     expect(suggested.every((t) => t.to === 'user-1')).toBe(true);
     expect(sumMinor(suggested.map((t) => t.amountMinor))).toBe(15000);
 
     // Now recompute balances WITH those settlements recorded -> everyone zero.
-    resultQueue.push([{ id: 'exp-1', tripId: 'trip-1', amountMinor: 20000, deletedAt: null }]);
+    resultQueue.push([{ totalMinor: 20000 }]);
     resultQueue.push([
-      { userId: 'user-1', owedMinor: 5000, paidMinor: 20000 },
-      { userId: 'user-2', owedMinor: 5000, paidMinor: 0 },
-      { userId: 'user-3', owedMinor: 5000, paidMinor: 0 },
-      { userId: 'user-4', owedMinor: 5000, paidMinor: 0 },
+      { userId: 'user-1', netMinor: 15000 },
+      { userId: 'user-2', netMinor: -5000 },
+      { userId: 'user-3', netMinor: -5000 },
+      { userId: 'user-4', netMinor: -5000 },
     ]);
     resultQueue.push(
       suggested.map((t) => ({ fromUserId: t.from, toUserId: t.to, amountMinor: t.amountMinor }))

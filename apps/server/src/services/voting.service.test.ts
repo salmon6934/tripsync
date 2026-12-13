@@ -17,13 +17,15 @@ const mockUpdateWhere = vi.fn(() => ({ returning: mockUpdateReturning }));
 const mockSet = vi.fn(() => ({ where: mockUpdateWhere }));
 const mockUpdate = vi.fn(() => ({ set: mockSet }));
 
-vi.mock('../db/index.js', () => ({
-  db: {
+vi.mock('../db/index.js', () => {
+  const dbMock: any = {
     insert: (...args: any[]) => mockInsert(...args),
     select: (...args: any[]) => mockSelect(...args),
     update: (...args: any[]) => mockUpdate(...args),
-  },
-}));
+  };
+  dbMock.transaction = (cb: any) => cb(dbMock);
+  return { db: dbMock };
+});
 
 vi.mock('../db/schema.js', () => ({
   votes: {
@@ -151,7 +153,9 @@ describe('Voting Service', () => {
 
       // First select: get the poll
       mockWhere.mockResolvedValueOnce([fakePoll]);
-      // Second select: hasUserVoted check — no existing responses
+      // Second select: verify option belongs to poll
+      mockWhere.mockResolvedValueOnce([{ id: 'opt-1' }]);
+      // Third select: hasUserVoted check — no existing responses
       mockWhere.mockResolvedValueOnce([]);
 
       const fakeResponse = {
@@ -199,7 +203,9 @@ describe('Voting Service', () => {
 
       // First select: get poll
       mockWhere.mockResolvedValueOnce([fakePoll]);
-      // Second select: hasUserVoted — user already voted
+      // Second select: verify option belongs to poll
+      mockWhere.mockResolvedValueOnce([{ id: 'opt-2' }]);
+      // Third select: hasUserVoted — user already voted
       mockWhere.mockResolvedValueOnce([{ id: 'resp-existing', voteId: 'vote-1', optionId: 'opt-1', userId: 'user-2' }]);
 
       const result = await castVote('vote-1', 'opt-2', 'user-2');
@@ -222,6 +228,7 @@ describe('Voting Service', () => {
 
       // User 2 votes
       mockWhere.mockResolvedValueOnce([fakePoll]);
+      mockWhere.mockResolvedValueOnce([{ id: 'opt-1' }]);
       mockWhere.mockResolvedValueOnce([]);
       mockReturning.mockResolvedValueOnce([{ id: 'resp-1', voteId: 'vote-1', optionId: 'opt-1', userId: 'user-2' }]);
       const result1 = await castVote('vote-1', 'opt-1', 'user-2');
@@ -229,6 +236,7 @@ describe('Voting Service', () => {
 
       // User 3 votes
       mockWhere.mockResolvedValueOnce([fakePoll]);
+      mockWhere.mockResolvedValueOnce([{ id: 'opt-2' }]);
       mockWhere.mockResolvedValueOnce([]);
       mockReturning.mockResolvedValueOnce([{ id: 'resp-2', voteId: 'vote-1', optionId: 'opt-2', userId: 'user-3' }]);
       const result2 = await castVote('vote-1', 'opt-2', 'user-3');
@@ -236,10 +244,30 @@ describe('Voting Service', () => {
 
       // User 4 votes
       mockWhere.mockResolvedValueOnce([fakePoll]);
+      mockWhere.mockResolvedValueOnce([{ id: 'opt-1' }]);
       mockWhere.mockResolvedValueOnce([]);
       mockReturning.mockResolvedValueOnce([{ id: 'resp-3', voteId: 'vote-1', optionId: 'opt-1', userId: 'user-4' }]);
       const result3 = await castVote('vote-1', 'opt-1', 'user-4');
       expect('error' in result3).toBe(false);
+    });
+
+    it('should reject an option that does not belong to the poll', async () => {
+      const fakePoll = {
+        id: 'vote-1',
+        tripId: 'trip-1',
+        question: 'Where to eat?',
+        isResolved: false,
+        createdBy: 'user-1',
+        winningOptionId: null,
+      };
+
+      mockWhere.mockResolvedValueOnce([fakePoll]);
+      mockWhere.mockResolvedValueOnce([]);
+
+      const result = await castVote('vote-1', 'foreign-opt', 'user-2');
+      expect('error' in result).toBe(true);
+      expect((result as any).error).toBe('OPTION_NOT_FOUND');
+      expect(mockInsert).not.toHaveBeenCalled();
     });
   });
 
@@ -299,8 +327,9 @@ describe('Voting Service', () => {
         winningOptionId: null,
       };
 
-      // Select poll
+      // Select poll, then verify winning option belongs to poll
       mockWhere.mockResolvedValueOnce([fakePoll]);
+      mockWhere.mockResolvedValueOnce([{ id: 'opt-1' }]);
 
       const updatedPoll = { ...fakePoll, isResolved: true, winningOptionId: 'opt-1' };
       mockUpdateReturning.mockResolvedValueOnce([updatedPoll]);
@@ -350,6 +379,7 @@ describe('Voting Service', () => {
         winningOptionId: null,
       };
       mockWhere.mockResolvedValueOnce([fakePoll]);
+      mockWhere.mockResolvedValueOnce([{ id: 'opt-1' }]);
       mockUpdateReturning.mockResolvedValueOnce([{ ...fakePoll, isResolved: true, winningOptionId: 'opt-1' }]);
       await resolvePoll('vote-1', 'opt-1', 'user-1');
 
@@ -361,10 +391,43 @@ describe('Voting Service', () => {
       expect('error' in voteResult).toBe(true);
       expect((voteResult as any).error).toBe(ErrorCodes.VOTE_POLL_RESOLVED);
     });
+
+    it('should reject non-creator non-owner attempts to resolve a poll', async () => {
+      const fakePoll = {
+        id: 'vote-1',
+        tripId: 'trip-1',
+        question: 'Where to eat?',
+        isResolved: false,
+        createdBy: 'user-1',
+        winningOptionId: null,
+      };
+      mockWhere.mockResolvedValueOnce([fakePoll]);
+
+      const result = await resolvePoll('vote-1', 'opt-1', 'other-editor', 'editor');
+      expect('error' in result).toBe(true);
+      expect((result as any).error).toBe(ErrorCodes.TRIP_PERMISSION_DENIED);
+    });
+
+    it('should allow trip owner to resolve another member poll', async () => {
+      const fakePoll = {
+        id: 'vote-1',
+        tripId: 'trip-1',
+        question: 'Where to eat?',
+        isResolved: false,
+        createdBy: 'user-2',
+        winningOptionId: null,
+      };
+      mockWhere.mockResolvedValueOnce([fakePoll]);
+      mockWhere.mockResolvedValueOnce([{ id: 'opt-1' }]);
+      mockUpdateReturning.mockResolvedValueOnce([{ ...fakePoll, isResolved: true, winningOptionId: 'opt-1' }]);
+
+      const result = await resolvePoll('vote-1', 'opt-1', 'trip-owner', 'owner');
+      expect('error' in result).toBe(false);
+    });
   });
 
   describe('listPolls', () => {
-    it('should return all polls with their options for a trip', async () => {
+    it('should return all polls with their options, tallies, and userOptionId for a trip', async () => {
       const fakeVotes = [
         { id: 'vote-1', tripId: 'trip-1', question: 'Where to eat?', isResolved: false, createdBy: 'user-1' },
         { id: 'vote-2', tripId: 'trip-1', question: 'What to do?', isResolved: false, createdBy: 'user-2' },
@@ -380,18 +443,28 @@ describe('Voting Service', () => {
         { id: 'opt-4', voteId: 'vote-2', title: 'Beach' },
       ];
 
-      // First call: get all votes for trip
-      mockWhere.mockResolvedValueOnce(fakeVotes);
-      // Second call: get options for vote-1
-      mockWhere.mockResolvedValueOnce(fakeOptionsVote1);
-      // Third call: get options for vote-2
-      mockWhere.mockResolvedValueOnce(fakeOptionsVote2);
+      const fakeResponses = [
+        { id: 'r-1', voteId: 'vote-1', optionId: 'opt-1', userId: 'user-1' },
+        { id: 'r-2', voteId: 'vote-1', optionId: 'opt-2', userId: 'user-2' },
+      ];
 
-      const result = await listPolls('trip-1');
+      // 1) votes for trip, 2) batched voteOptions, 3) batched voteResponses
+      mockWhere.mockResolvedValueOnce(fakeVotes);
+      mockWhere.mockResolvedValueOnce([...fakeOptionsVote1, ...fakeOptionsVote2]);
+      mockWhere.mockResolvedValueOnce(fakeResponses);
+
+      const result = await listPolls('trip-1', 'user-1');
 
       expect(result).toHaveLength(2);
       expect(result[0].options).toEqual(fakeOptionsVote1);
+      expect(result[0].userOptionId).toBe('opt-1');
+      expect(result[0].tallies).toEqual([
+        { optionId: 'opt-1', count: 1 },
+        { optionId: 'opt-2', count: 1 },
+      ]);
       expect(result[1].options).toEqual(fakeOptionsVote2);
+      expect(result[1].userOptionId).toBeNull();
+      expect(result[1].tallies).toEqual([]);
     });
   });
 });

@@ -25,8 +25,8 @@ const mockSet = vi.fn(() => ({ where: mockWhere }));
 const mockUpdate = vi.fn(() => ({ set: mockSet }));
 const mockDelete = vi.fn(() => ({ where: mockWhere }));
 
-vi.mock('../db/index.js', () => ({
-  db: {
+vi.mock('../db/index.js', () => {
+  const dbMock: any = {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     insert: (...args: any[]) => (mockInsert as any)(...args),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -35,8 +35,10 @@ vi.mock('../db/index.js', () => ({
     update: (...args: any[]) => (mockUpdate as any)(...args),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     delete: (...args: any[]) => (mockDelete as any)(...args),
-  },
-}));
+  };
+  dbMock.transaction = (cb: any) => cb(dbMock);
+  return { db: dbMock };
+});
 
 vi.mock('../db/schema.js', () => ({
   trips: { id: 'trips.id', inviteCode: 'trips.invite_code', createdAt: 'trips.created_at' },

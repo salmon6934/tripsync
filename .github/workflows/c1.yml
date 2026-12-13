@@ -7,8 +7,38 @@ on:
     branches: [main]
 
 jobs:
-  lint-and-build:
+  lint-build-and-test:
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tripsync
+          POSTGRES_PASSWORD: tripsync_dev
+          POSTGRES_DB: tripsync
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd="pg_isready -U tripsync -d tripsync"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      DATABASE_URL: postgresql://tripsync:tripsync_dev@localhost:5433/tripsync
+      REDIS_URL: redis://localhost:6379
+      NEXTAUTH_SECRET: ci-test-secret-must-be-at-least-32-chars
 
     steps:
       - uses: actions/checkout@v4
@@ -27,15 +57,23 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Typecheck web
+        run: npm run typecheck --workspace=apps/web
+
       - name: Build server
         run: npm run build --workspace=apps/server
 
       - name: Build web
         run: npm run build --workspace=apps/web
         env:
-          NEXTAUTH_SECRET: ci-test-secret
           NEXT_PUBLIC_API_URL: http://localhost:4000
           AUTH_TRUST_HOST: "true"
 
-      - name: Run server tests
-        run: npm run test --workspace=apps/server
+      - name: Run unit tests (server + web)
+        run: npm test
+
+      - name: Push schema to PostgreSQL
+        run: npm run db:push --workspace=apps/server
+
+      - name: Run server integration tests (PostgreSQL + Redis)
+        run: npm run test:integration --workspace=apps/server

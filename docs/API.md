@@ -115,7 +115,8 @@ Initializes a new trip, registers creator as `owner`, and sequentially generates
     "destinationLat": 15.2993,
     "destinationLng": 74.1240,
     "startDate": "2026-11-10",
-    "endDate": "2026-11-14"
+    "endDate": "2026-11-14",
+    "currency": "INR"
   }
   ```
 - **Response (201 Created)**: Trip record with auto-generated unique `inviteCode`.
@@ -227,16 +228,15 @@ Records a direct peer-to-peer debt repayment.
 
 | Event Name | Payload Shape | Description | Acknowledgment Callback |
 | :--- | :--- | :--- | :--- |
-| `join:trip` | `tripId: string` | Joins the real-time trip room and registers presence in Redis. | None |
-| `leave:trip` | `tripId: string` | Leaves room and removes presence. | None |
+| `join:trip` | `tripId: string` | Verifies trip membership in DB, joins room, and registers presence in Redis. | `({ ok, role } \| { error, message })` |
+| `leave:trip` | `tripId: string` | Leaves room and removes presence when user's last socket disconnects. | None |
 | `presence:heartbeat` | `{ tripId: string }` | Refreshes presence TTL (30s) in Redis. | None |
-| `presence:editing` | `{ tripId: string, blockId: string \| null }` | Marks which activity block the user is currently editing. | None |
+| `presence:editing` | `{ blockId: string \| null }` | Marks which activity block UUID the user is currently editing. | None |
 | `presence:cursor` | `{ tripId: string, x: number, y: number }` | Broadcasts live mouse pointer coordinates. | None |
 | `block:create` | `CreateBlockInput` | Adds a new activity block to a day column. | `({ ok, block } \| { error, message })` |
-| `block:update` | `{ blockId, updatedAt, ...updates }` | Updates block details (enforces Last-Write-Wins). | `({ ok, block } \| { error, message, block })` |
-| `block:move` | `{ blockId, targetDayId, targetPosition }` | Reorders or moves a block to a new day. | `({ ok, block } \| { error, message })` |
+| `block:update` | `{ blockId, baseVersion, ...updates }` | Updates block details with atomic `version` Compare-And-Swap. | `({ ok, block } \| { error, message, block })` |
+| `block:move` | `{ blockId, targetDayId, beforeBlockId, afterBlockId }` | Computes fractional midpoint server-side inside a transaction (rebalances if `< 1e-9`). | `({ ok, block, rebalancedBlocks? } \| { error, message })` |
 | `block:delete` | `{ blockId }` | Deletes an activity block and unlinks expenses. | `({ ok, block } \| { error, message })` |
-| `vote:cast` | `{ voteId, optionId }` | Submits user vote for an option. | `({ ok, tallies } \| { error })` |
 
 ---
 
@@ -251,7 +251,12 @@ Records a direct peer-to-peer debt repayment.
 | `block:created` | `trip:<tripId>` (excluding sender) | `{ block, userId }` | Delivers newly created block to collaborators. |
 | `block:updated` | `trip:<tripId>` (excluding sender) | `{ block, userId }` | Delivers updated block details. |
 | `block:moved` | `trip:<tripId>` (excluding sender) | `{ block, userId }` | Updates card order and day placement. |
+| `day:reordered` | `trip:<tripId>` | `{ dayId, blocks, userId }` | Broadcasts renormalized `1.0, 2.0, ...` positions after rebalance. |
 | `block:deleted` | `trip:<tripId>` (excluding sender) | `{ blockId, userId }` | Triggers card removal on peer boards. |
+| `vote:created` | `trip:<tripId>` | `{ vote, options, userId }` | Emitted when a poll is created via REST. |
+| `vote:cast` | `trip:<tripId>` | `{ voteId, optionId, userId, tallies }` | Emitted with live tallies when a vote is cast via REST. |
+| `vote:resolved` | `trip:<tripId>` | `{ voteId, winningOptionId, vote, userId }` | Emitted when a poll is resolved via REST. |
+| `vote:deleted` | `trip:<tripId>` | `{ voteId, userId }` | Emitted when a poll is deleted via REST. |
 | `expense:created` | `trip:<tripId>` | `{ expense, splits, userId }` | Emitted when an expense is added via REST. |
 | `expense:settled` | `trip:<tripId>` | `{ settlement, userId }` | Emitted when a settlement payment is logged. |
 | `notification:new` | `user:<userId>` | `NotificationRecord` | Dispatches real-time user-specific notification. |

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, beforeEach, vi } from 'vitest';
 import { createServer, Server as HttpServer } from 'http';
 import express from 'express';
 import { Server as SocketIOServer } from 'socket.io';
@@ -6,10 +6,16 @@ import { io as ioClient, Socket as ClientSocket } from 'socket.io-client';
 import jwt from 'jsonwebtoken';
 import { JWT_SECRET } from '../middleware/auth.js';
 
+vi.mock('../services/trip.service.js', () => ({
+  getMembership: vi.fn(),
+  getTripCurrency: vi.fn().mockResolvedValue('INR'),
+}));
+
 // Mock the itinerary service
 vi.mock('../services/itinerary.service.js', () => ({
   createBlock: vi.fn(),
   updateBlock: vi.fn(),
+  updateBlockWithCas: vi.fn(),
   moveBlock: vi.fn(),
   deleteBlock: vi.fn(),
 }));
@@ -23,14 +29,17 @@ vi.mock('../db/index.js', () => ({
   },
 }));
 
-import { createBlock, updateBlock, moveBlock, deleteBlock } from '../services/itinerary.service.js';
+import { createBlock, updateBlock, updateBlockWithCas, moveBlock, deleteBlock } from '../services/itinerary.service.js';
+import { getMembership } from '../services/trip.service.js';
 import { db } from '../db/index.js';
 import { registerBlockHandlers } from './blocks.js';
 
 const mockedCreateBlock = vi.mocked(createBlock);
 const mockedUpdateBlock = vi.mocked(updateBlock);
+const mockedUpdateBlockWithCas = vi.mocked(updateBlockWithCas);
 const mockedMoveBlock = vi.mocked(moveBlock);
 const mockedDeleteBlock = vi.mocked(deleteBlock);
+const mockedGetMembership = vi.mocked(getMembership);
 const mockedDb = vi.mocked(db) as any;
 
 describe('Socket.io Block Handlers', () => {
@@ -39,7 +48,7 @@ describe('Socket.io Block Handlers', () => {
   let port: number;
   let clientSockets: ClientSocket[] = [];
 
-  const tripId = 'trip-test-123';
+  const tripId = '99999999-9999-4999-8999-999999999999';
   const dayId = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
   const blockId = 'b1eebc99-9c0b-4ef8-bb6d-6bb9bd380a22';
   const targetDayId = 'c2eebc99-9c0b-4ef8-bb6d-6bb9bd380a33';
@@ -110,6 +119,10 @@ describe('Socket.io Block Handlers', () => {
         resolve();
       });
     });
+  });
+
+  beforeEach(() => {
+    mockedGetMembership.mockResolvedValue({ role: 'editor' } as any);
   });
 
   afterEach(() => {
@@ -463,6 +476,45 @@ describe('Socket.io Block Handlers', () => {
       });
 
       expect(ack.error).toBe('VALIDATION_ERROR');
+    });
+
+    it('should reject block mutations from viewer members', async () => {
+      mockedGetMembership.mockResolvedValue({ role: 'viewer' } as any);
+
+      const clientA = await connectClient('user-viewer', 'viewer@example.com');
+      await joinTrip(clientA, tripId);
+
+      const ack = await new Promise<any>((resolve) => {
+        clientA.emit(
+          'block:create',
+          { dayId, title: 'Unauthorized block', category: 'activity' },
+          (response: any) => resolve(response)
+        );
+      });
+
+      expect(ack.error).toBe('TRIP_PERMISSION_DENIED');
+      expect(mockedCreateBlock).not.toHaveBeenCalled();
+    });
+
+    it('should return CONFLICT via atomic baseVersion CAS when version mismatches', async () => {
+      const clientA = await connectClient('user-A', 'a@example.com');
+      await joinTrip(clientA, tripId);
+
+      mockedUpdateBlockWithCas.mockResolvedValueOnce({
+        status: 'conflict',
+        block: { id: blockId, version: 2, title: 'Server Title' } as any,
+      });
+
+      const ack = await new Promise<any>((resolve) => {
+        clientA.emit(
+          'block:update',
+          { blockId, baseVersion: 1, title: 'Stale Client Title' },
+          (response: any) => resolve(response)
+        );
+      });
+
+      expect(ack.error).toBe('CONFLICT');
+      expect(ack.block.version).toBe(2);
     });
   });
 });

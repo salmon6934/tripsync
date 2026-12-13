@@ -1,9 +1,9 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState } from 'react';
 import { useParams } from 'next/navigation';
 import { useSession } from 'next-auth/react';
-import { useSocket } from '@/hooks/useSocket';
+import { useTripData } from '@/components/TripDataProvider';
 import { useVotes } from '@/hooks/useVotes';
 import { PollCard, Poll } from '@/components/votes/PollCard';
 import { CreatePollForm } from '@/components/votes/CreatePollForm';
@@ -16,7 +16,7 @@ export default function TripVotesPage() {
   const token = (session as any)?.accessToken as string | undefined;
   const currentUserId = (session as any)?.user?.id as string | undefined;
 
-  const { socket } = useSocket({ tripId, token });
+  const { socket, userRole } = useTripData();
   const {
     polls,
     tallies,
@@ -32,29 +32,6 @@ export default function TripVotesPage() {
   const [isCreating, setIsCreating] = useState(false);
   const [resolvingPoll, setResolvingPoll] = useState<Poll | null>(null);
   const [isResolving, setIsResolving] = useState(false);
-  const [userRole, setUserRole] = useState<string | null>(null);
-
-  // Fetch current user's trip role
-  const fetchUserRole = useCallback(async () => {
-    if (!token || !tripId || !currentUserId) return;
-    try {
-      const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/members`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const me = (data.members || []).find((m: any) => m.userId === currentUserId);
-        if (me) setUserRole(me.role);
-      }
-    } catch {
-      // Silently fail
-    }
-  }, [token, tripId, currentUserId]);
-
-  useEffect(() => {
-    fetchUserRole();
-  }, [fetchUserRole]);
 
   const isOwner = userRole === 'owner';
 

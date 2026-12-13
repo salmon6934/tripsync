@@ -26,6 +26,7 @@ export interface Trip {
   inviteCode: string;
   coverImageUrl: string | null;
   timezone: string | null;
+  currency: string;
   createdAt: Date;
 }
 
@@ -42,6 +43,7 @@ export interface CreateTripInput {
   destination: string;
   startDate: Date;
   endDate: Date;
+  currency?: string;
 }
 
 // Itinerary
@@ -69,6 +71,7 @@ export interface ActivityBlock {
   estimatedCost: number | null;
   currency: string;
   position: number;
+  version: number;
   createdBy: string;
   lastEditedBy: string | null;
   createdAt: Date;
@@ -78,7 +81,9 @@ export interface ActivityBlock {
 export interface MoveBlockInput {
   blockId: string;
   targetDayId: string;
-  targetPosition: number;
+  beforeBlockId?: string | null;
+  afterBlockId?: string | null;
+  targetPosition?: number;
 }
 
 // Presence

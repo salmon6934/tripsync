@@ -24,16 +24,25 @@ FROM node:22-alpine AS runner
 
 WORKDIR /app
 
+ENV NODE_ENV=production
+
 COPY package.json package-lock.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY apps/server/package.json ./apps/server/
 
 RUN npm ci --omit=dev
 
-COPY --from=builder /app/packages/shared/dist/ ./packages/shared/dist/
-COPY --from=builder /app/apps/server/dist/ ./apps/server/dist/
-COPY packages/shared/package.json ./packages/shared/
+COPY --chown=node:node --from=builder /app/packages/shared/dist/ ./packages/shared/dist/
+COPY --chown=node:node --from=builder /app/apps/server/dist/ ./apps/server/dist/
+COPY --chown=node:node --from=builder /app/apps/server/drizzle/ ./apps/server/drizzle/
+COPY --chown=node:node apps/server/drizzle.config.ts ./apps/server/drizzle.config.ts
+COPY --chown=node:node packages/shared/package.json ./packages/shared/
+
+USER node
 
 EXPOSE 4000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||4000)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 CMD ["node", "apps/server/dist/index.js"]

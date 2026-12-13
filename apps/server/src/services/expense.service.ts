@@ -1,7 +1,7 @@
-import { eq, and, isNull, desc, lt, or, type SQL } from 'drizzle-orm';
+import { eq, and, isNull, desc, lt, or, inArray, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { expenses, expenseSplits, settlements, users } from '../db/schema.js';
-import { getMembers } from './trip.service.js';
+import { getMembers, getTripCurrency } from './trip.service.js';
 import { logActivityAndBroadcast } from './activity-feed.service.js';
 import { ErrorCodes, type SettlementTransaction } from '@tripsync/shared';
 
@@ -244,30 +244,36 @@ export async function createExpense(tripId: string, input: CreateExpenseInput) {
     return { error: built.error };
   }
 
-  const [expense] = await db
-    .insert(expenses)
-    .values({
-      tripId,
-      title: input.title,
-      amountMinor: input.amountMinor,
-      currency: input.currency ?? 'INR',
-      paidBy: built.paidByUserId,
-      splitType: input.splitType,
-      activityBlockId: input.activityBlockId ?? null,
-    })
-    .returning();
+  const tripCurrency = await getTripCurrency(tripId);
 
-  const splits = await db
-    .insert(expenseSplits)
-    .values(
-      built.rows.map((r) => ({
-        expenseId: expense.id,
-        userId: r.userId,
-        owedMinor: r.owedMinor,
-        paidMinor: r.paidMinor,
-      }))
-    )
-    .returning();
+  const { expense, splits } = await db.transaction(async (tx) => {
+    const [createdExpense] = await tx
+      .insert(expenses)
+      .values({
+        tripId,
+        title: input.title,
+        amountMinor: input.amountMinor,
+        currency: tripCurrency,
+        paidBy: built.paidByUserId,
+        splitType: input.splitType,
+        activityBlockId: input.activityBlockId ?? null,
+      })
+      .returning();
+
+    const createdSplits = await tx
+      .insert(expenseSplits)
+      .values(
+        built.rows.map((r) => ({
+          expenseId: createdExpense.id,
+          userId: r.userId,
+          owedMinor: r.owedMinor,
+          paidMinor: r.paidMinor,
+        }))
+      )
+      .returning();
+
+    return { expense: createdExpense, splits: createdSplits };
+  });
 
   logActivityAndBroadcast(tripId, built.paidByUserId, 'created', 'expense', expense.id, {
     title: input.title,
@@ -326,33 +332,39 @@ export async function updateExpense(
     return { error: built.error };
   }
 
-  const [expense] = await db
-    .update(expenses)
-    .set({
-      title: merged.title,
-      amountMinor: merged.amountMinor,
-      currency: merged.currency ?? 'INR',
-      paidBy: built.paidByUserId,
-      splitType: merged.splitType,
-      activityBlockId: merged.activityBlockId ?? null,
-    })
-    .where(eq(expenses.id, expenseId))
-    .returning();
+  const tripCurrency = await getTripCurrency(existing.tripId);
 
-  // Recompute splits: replace the old rows entirely.
-  await db.delete(expenseSplits).where(eq(expenseSplits.expenseId, expenseId));
+  const { expense, splits } = await db.transaction(async (tx) => {
+    const [updatedExpense] = await tx
+      .update(expenses)
+      .set({
+        title: merged.title,
+        amountMinor: merged.amountMinor,
+        currency: tripCurrency,
+        paidBy: built.paidByUserId,
+        splitType: merged.splitType,
+        activityBlockId: merged.activityBlockId ?? null,
+      })
+      .where(eq(expenses.id, expenseId))
+      .returning();
 
-  const splits = await db
-    .insert(expenseSplits)
-    .values(
-      built.rows.map((r) => ({
-        expenseId,
-        userId: r.userId,
-        owedMinor: r.owedMinor,
-        paidMinor: r.paidMinor,
-      }))
-    )
-    .returning();
+    // Recompute splits: replace the old rows entirely.
+    await tx.delete(expenseSplits).where(eq(expenseSplits.expenseId, expenseId));
+
+    const createdSplits = await tx
+      .insert(expenseSplits)
+      .values(
+        built.rows.map((r) => ({
+          expenseId,
+          userId: r.userId,
+          owedMinor: r.owedMinor,
+          paidMinor: r.paidMinor,
+        }))
+      )
+      .returning();
+
+    return { expense: updatedExpense, splits: createdSplits };
+  });
 
   logActivityAndBroadcast(
     existing.tripId,
@@ -437,9 +449,10 @@ export async function recordSettlement(
       .where(eq(users.id, toUserId));
     const toUserName = toUser?.name ?? 'Someone';
 
+    const tripCurrency = await getTripCurrency(tripId);
     await logActivityAndBroadcast(tripId, fromUserId, 'settled', 'settlement', settlement.id, {
       counterparty: toUserName,
-      amount: formatMoneyMinor(amountMinor),
+      amount: formatMoneyMinor(amountMinor, tripCurrency),
       amountMinor,
       toUserId,
     });
@@ -449,17 +462,18 @@ export async function recordSettlement(
 }
 
 /**
- * Formats integer minor units into an INR display string with 2 decimals and
- * grouped thousands (e.g. 50000 -> "INR 500.00"). Settlements carry no currency
- * column and this app is INR-centric, so INR is the fixed default.
+ * Formats integer minor units into a trip-currency display string.
  */
-function formatMoneyMinor(amountMinor: number): string {
-  const major = amountMinor / 100;
-  const formatted = major.toLocaleString('en-IN', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
+function formatMoneyMinor(amountMinor: number, currency: string = 'INR'): string {
+  const zeroDecimal = currency === 'JPY' || currency === 'KRW';
+  const divisor = zeroDecimal ? 1 : 100;
+  const fractionDigits = zeroDecimal ? 0 : 2;
+  const major = amountMinor / divisor;
+  const formatted = major.toLocaleString(currency === 'INR' ? 'en-IN' : 'en-US', {
+    minimumFractionDigits: fractionDigits,
+    maximumFractionDigits: fractionDigits,
   });
-  return `INR ${formatted}`;
+  return `${currency} ${formatted}`;
 }
 
 /** Lists all settlement records for a trip. */
@@ -483,30 +497,36 @@ export async function getSettlements(tripId: string) {
 async function aggregateTrip(
   tripId: string
 ): Promise<{ totalMinor: number; balances: Map<string, number> }> {
-  const activeExpenses = await db
-    .select()
-    .from(expenses)
-    .where(and(eq(expenses.tripId, tripId), isNull(expenses.deletedAt)));
+  const [totalRows, splitAggRows, tripSettlements] = await Promise.all([
+    db
+      .select({
+        totalMinor: sql<number>`COALESCE(SUM(${expenses.amountMinor}), 0)::int`,
+      })
+      .from(expenses)
+      .where(and(eq(expenses.tripId, tripId), isNull(expenses.deletedAt))),
+    db
+      .select({
+        userId: expenseSplits.userId,
+        netMinor: sql<number>`COALESCE(SUM(${expenseSplits.paidMinor} - ${expenseSplits.owedMinor}), 0)::int`,
+      })
+      .from(expenseSplits)
+      .innerJoin(expenses, eq(expenseSplits.expenseId, expenses.id))
+      .where(and(eq(expenses.tripId, tripId), isNull(expenses.deletedAt)))
+      .groupBy(expenseSplits.userId),
+    db.select().from(settlements).where(eq(settlements.tripId, tripId)),
+  ]);
 
+  const totalMinor = Number(totalRows[0]?.totalMinor ?? 0);
   const balances = new Map<string, number>();
   const bump = (userId: string, delta: number) =>
     balances.set(userId, (balances.get(userId) ?? 0) + delta);
 
-  let totalMinor = 0;
-  for (const expense of activeExpenses) {
-    totalMinor += expense.amountMinor;
-    const splits = await db
-      .select()
-      .from(expenseSplits)
-      .where(eq(expenseSplits.expenseId, expense.id));
-    for (const s of splits) {
-      bump(s.userId, s.paidMinor - s.owedMinor);
-    }
+  for (const row of splitAggRows) {
+    bump(row.userId, Number(row.netMinor));
   }
 
   // Fold in recorded settlements with a consistent sign convention:
   // from_user += amount (they paid, so they owe less), to_user -= amount.
-  const tripSettlements = await getSettlements(tripId);
   for (const st of tripSettlements) {
     bump(st.fromUserId, st.amountMinor);
     bump(st.toUserId, -st.amountMinor);
@@ -535,7 +555,10 @@ export async function getBalances(tripId: string): Promise<Map<string, number>> 
  *
  * All arithmetic is exact because balances are integer minor units.
  */
-export function simplifyDebts(balances: Map<string, number>): SettlementTransaction[] {
+export function simplifyDebts(
+  balances: Map<string, number>,
+  currency: string = 'INR'
+): SettlementTransaction[] {
   const transactions: SettlementTransaction[] = [];
 
   const creditors: { userId: string; amount: number }[] = [];
@@ -559,7 +582,7 @@ export function simplifyDebts(balances: Map<string, number>): SettlementTransact
       from: debtors[j].userId,
       to: creditors[i].userId,
       amountMinor: settleAmount,
-      currency: 'INR',
+      currency,
     });
 
     creditors[i].amount -= settleAmount;
@@ -578,8 +601,8 @@ export function simplifyDebts(balances: Map<string, number>): SettlementTransact
  * greedy `simplifyDebts` matching.
  */
 export async function computeSettlements(tripId: string): Promise<SettlementTransaction[]> {
-  const balances = await getBalances(tripId);
-  return simplifyDebts(balances);
+  const [balances, currency] = await Promise.all([getBalances(tripId), getTripCurrency(tripId)]);
+  return simplifyDebts(balances, currency);
 }
 
 /**
@@ -587,14 +610,17 @@ export async function computeSettlements(tripId: string): Promise<SettlementTran
  * minor units), and the minimal suggested settlements to zero out balances.
  */
 export async function getTripSummary(tripId: string) {
-  const { totalMinor, balances } = await aggregateTrip(tripId);
+  const [{ totalMinor, balances }, currency] = await Promise.all([
+    aggregateTrip(tripId),
+    getTripCurrency(tripId),
+  ]);
 
   const memberBalances = Array.from(balances.entries()).map(([userId, balanceMinor]) => ({
     userId,
     balanceMinor,
   }));
 
-  return { totalMinor, memberBalances, settlements: simplifyDebts(balances) };
+  return { totalMinor, currency, memberBalances, settlements: simplifyDebts(balances, currency) };
 }
 
 // ─── Link to Activity Block ──────────────────────────────────────────────────
@@ -660,17 +686,22 @@ export async function getExpenses(tripId: string, limit?: number, cursor?: strin
     .orderBy(desc(expenses.createdAt), desc(expenses.id));
 
   const allExpenses = limit != null ? await query.limit(limit) : await query;
+  if (allExpenses.length === 0) return [];
 
-  const expensesWithSplits = await Promise.all(
-    allExpenses.map(async (expense) => {
-      const splits = await db
-        .select()
-        .from(expenseSplits)
-        .where(eq(expenseSplits.expenseId, expense.id));
+  const allSplits = await db
+    .select()
+    .from(expenseSplits)
+    .where(inArray(expenseSplits.expenseId, allExpenses.map((e) => e.id)));
 
-      return { ...expense, splits };
-    })
-  );
+  const splitsByExpense = new Map<string, typeof allSplits>();
+  for (const split of allSplits) {
+    const list = splitsByExpense.get(split.expenseId) ?? [];
+    list.push(split);
+    splitsByExpense.set(split.expenseId, list);
+  }
 
-  return expensesWithSplits;
+  return allExpenses.map((expense) => ({
+    ...expense,
+    splits: splitsByExpense.get(expense.id) ?? [],
+  }));
 }

@@ -2,11 +2,13 @@
 
 import { SessionProvider } from 'next-auth/react';
 import { Toaster } from 'sonner';
+import { SocketProvider } from './SocketProvider';
 
 export function Providers({ children }: { children: React.ReactNode }) {
   return (
     <SessionProvider>
-      {children}
+      <SocketProvider>
+        {children}
       {/*
        * DECISION: real-time events keep using ephemeral sonner toasts rather
        * than a persistent inline banner. A true "pinned live-activity strip"
@@ -34,6 +36,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
           },
         }}
       />
+      </SocketProvider>
     </SessionProvider>
   );
 }

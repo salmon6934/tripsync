@@ -35,7 +35,7 @@ export function useVotes({ socket, tripId, token, currentUserId }: UseVotesOptio
   const [userVotes, setUserVotes] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
 
-  // Fetch all polls and their tallies on mount
+  // Fetch all polls, tallies, and the current user's selections in one request
   const fetchPolls = useCallback(async () => {
     if (!token || !tripId) return;
 
@@ -44,36 +44,27 @@ export function useVotes({ socket, tripId, token, currentUserId }: UseVotesOptio
       if (!res.ok) return;
 
       const data = await res.json();
-      const fetchedPolls: Poll[] = data.votes || [];
+      const fetchedPolls: Array<
+        Poll & { tallies?: Tally[]; userOptionId?: string | null }
+      > = data.votes || [];
       setPolls(fetchedPolls);
 
-      // Fetch tallies for each poll
       const talliesMap: Record<string, Tally[]> = {};
+      const votesMap: Record<string, string> = {};
       for (const poll of fetchedPolls) {
-        try {
-          const tallyRes = await apiFetch(`/api/votes/${poll.id}/tallies`, { token });
-          if (tallyRes.ok) {
-            const tallyData = await tallyRes.json();
-            talliesMap[poll.id] = tallyData.tallies || [];
-          }
-        } catch {
-          talliesMap[poll.id] = [];
+        talliesMap[poll.id] = poll.tallies ?? [];
+        if (poll.userOptionId) {
+          votesMap[poll.id] = poll.userOptionId;
         }
       }
       setTallies(talliesMap);
-
-      // Determine which polls current user has voted on
-      if (currentUserId && fetchedPolls.length > 0) {
-        const votesMap: Record<string, string> = {};
-        // We check tallies + responses on server side; for now we'll track locally
-        setUserVotes(votesMap);
-      }
+      setUserVotes(votesMap);
     } catch (error) {
       console.error('Failed to fetch polls:', error);
     } finally {
       setLoading(false);
     }
-  }, [token, tripId, currentUserId]);
+  }, [token, tripId]);
 
   useEffect(() => {
     fetchPolls();
@@ -108,21 +99,32 @@ export function useVotes({ socket, tripId, token, currentUserId }: UseVotesOptio
             : p
         )
       );
-      if (!isNotificationsMuted()) {
+      if (data.userId !== currentUserId && !isNotificationsMuted()) {
         toast.info('A poll has been resolved');
       }
+    }
+
+    function handleVoteDeleted(data: { voteId: string }) {
+      setPolls((prev) => prev.filter((p) => p.id !== data.voteId));
+      setTallies((prev) => {
+        const next = { ...prev };
+        delete next[data.voteId];
+        return next;
+      });
     }
 
     socket.on('vote:created', handleVoteCreated);
     socket.on('vote:cast', handleVoteCast);
     socket.on('vote:resolved', handleVoteResolved);
+    socket.on('vote:deleted', handleVoteDeleted);
 
     return () => {
       socket.off('vote:created', handleVoteCreated);
       socket.off('vote:cast', handleVoteCast);
       socket.off('vote:resolved', handleVoteResolved);
+      socket.off('vote:deleted', handleVoteDeleted);
     };
-  }, [socket]);
+  }, [socket, currentUserId]);
 
   // Create a new poll
   const createPoll = useCallback(
@@ -143,15 +145,15 @@ export function useVotes({ socket, tripId, token, currentUserId }: UseVotesOptio
 
       const data = await res.json();
       const newPoll: Poll = { ...data.vote, options: data.options };
-      setPolls((prev) => [newPoll, ...prev]);
+      setPolls((prev) => {
+        if (prev.some((p) => p.id === newPoll.id)) return prev;
+        return [newPoll, ...prev];
+      });
       setTallies((prev) => ({ ...prev, [newPoll.id]: [] }));
-
-      // Broadcast via socket
-      socket?.emit('vote:create', { question, options });
 
       toast.success('Poll created');
     },
-    [token, tripId, socket]
+    [token, tripId]
   );
 
   // Cast a vote
@@ -171,23 +173,24 @@ export function useVotes({ socket, tripId, token, currentUserId }: UseVotesOptio
         return;
       }
 
+      const data = await res.json();
+
       // Track user's vote locally
       setUserVotes((prev) => ({ ...prev, [voteId]: optionId }));
 
-      // Fetch updated tallies
-      const tallyRes = await apiFetch(`/api/votes/${voteId}/tallies`, { token });
-      if (tallyRes.ok) {
-        const tallyData = await tallyRes.json();
-        const newTallies = tallyData.tallies || [];
-        setTallies((prev) => ({ ...prev, [voteId]: newTallies }));
-
-        // Broadcast via socket so other users get tallies
-        socket?.emit('vote:cast', { voteId, optionId });
+      if (Array.isArray(data.tallies)) {
+        setTallies((prev) => ({ ...prev, [voteId]: data.tallies }));
+      } else {
+        const tallyRes = await apiFetch(`/api/votes/${voteId}/tallies`, { token });
+        if (tallyRes.ok) {
+          const tallyData = await tallyRes.json();
+          setTallies((prev) => ({ ...prev, [voteId]: tallyData.tallies || [] }));
+        }
       }
 
       toast.success('Vote cast!');
     },
-    [token, socket]
+    [token]
   );
 
   // Resolve a poll
@@ -214,12 +217,9 @@ export function useVotes({ socket, tripId, token, currentUserId }: UseVotesOptio
         )
       );
 
-      // Broadcast via socket
-      socket?.emit('vote:resolve', { voteId, winningOptionId });
-
       toast.success('Poll resolved');
     },
-    [token, socket]
+    [token]
   );
 
   // Delete a poll (owner only)

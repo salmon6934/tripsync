@@ -10,10 +10,10 @@ import { ActivityFeedPanel } from '@/components/ActivityFeedPanel';
 import { Logo } from '@/components/Logo';
 import { NotificationBell } from '@/components/NotificationBell';
 import { MembersPanel, MembersButton, MemberWithStatus } from '@/components/presence/OnlineAvatars';
+import { TripDataProvider, useTripData } from '@/components/TripDataProvider';
 import { useActivityFeed } from '@/hooks/useActivityFeed';
 import { useAuthGuard } from '@/hooks/useAuthGuard';
 import { usePresence } from '@/hooks/usePresence';
-import { useSocket } from '@/hooks/useSocket';
 import { formatDateRange } from '@/lib/format';
 
 const tabs = [
@@ -24,50 +24,41 @@ const tabs = [
   { name: 'Settings', href: '/settings' },
 ];
 
-interface TripMember {
-  id: string;
-  userId: string;
-  role: string;
-  userName: string;
-  userEmail: string;
-  userAvatarId: number | null;
-}
-
-interface TripInfo {
-  id: string;
-  title: string;
-  destination: string;
-  startDate: string;
-  endDate: string;
-  coverImageUrl: string | null;
-  timezone: string | null;
-  currency?: string;
-}
-
-interface MiniBlock {
-  id: string;
-  title: string;
-  estimatedCost: number | null;
-  currency: string;
-}
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
-
 export default function TripLayout({ children }: { children: React.ReactNode }) {
   const authStatus = useAuthGuard();
   const { data: session } = useSession();
   const params = useParams();
-  const pathname = usePathname();
   const tripId = params.id as string;
-  const basePath = `/trip/${tripId}`;
   const token = (session as any)?.accessToken as string | undefined;
   const currentUserId = (session as any)?.user?.id as string | undefined;
 
+  return (
+    <TripDataProvider tripId={tripId} token={token} currentUserId={currentUserId}>
+      <TripLayoutShell authStatus={authStatus} tripId={tripId} token={token} currentUserId={currentUserId}>
+        {children}
+      </TripLayoutShell>
+    </TripDataProvider>
+  );
+}
+
+function TripLayoutShell({
+  children,
+  authStatus,
+  tripId,
+  token,
+  currentUserId,
+}: {
+  children: React.ReactNode;
+  authStatus: ReturnType<typeof useAuthGuard>;
+  tripId: string;
+  token: string | undefined;
+  currentUserId: string | undefined;
+}) {
+  const pathname = usePathname();
+  const basePath = `/trip/${tripId}`;
+
   const [membersOpen, setMembersOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
-  const [tripMembers, setTripMembers] = useState<TripMember[]>([]);
-  const [trip, setTrip] = useState<TripInfo | null>(null);
-  const [blocks, setBlocks] = useState<MiniBlock[]>([]);
   const [lastSeenMap, setLastSeenMap] = useState<Record<string, string>>({});
 
   const membersPanelKey = `members_panel_open:${tripId}`;
@@ -95,8 +86,8 @@ export default function TripLayout({ children }: { children: React.ReactNode }) 
     });
   }, [membersPanelKey]);
 
-  // Socket connection for presence (shared across all tabs)
-  const { socket } = useSocket({ tripId, token });
+  const { trip, members: tripMembers, days, socket } = useTripData();
+  const blocks = useMemo(() => days.flatMap((d) => d.blocks), [days]);
 
   // Online presence tracking
   const { onlineMembers } = usePresence({ socket, tripId, currentUserId });
@@ -104,77 +95,6 @@ export default function TripLayout({ children }: { children: React.ReactNode }) 
   // Activity feed
   const { activities, unreadCount: activityUnread, loading: activityLoading, loadMore, hasMore, markAsSeen } =
     useActivityFeed({ tripId, token, socket, currentUserId });
-
-  // Fetch all trip members from REST API
-  const fetchMembers = useCallback(async () => {
-    if (!token || !tripId) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/members`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setTripMembers(data.members || []);
-      }
-    } catch {
-      // Silently fail — members panel is non-critical
-    }
-  }, [token, tripId]);
-
-  // Fetch trip details for the header info bar / cover banner
-  const fetchTrip = useCallback(async () => {
-    if (!token || !tripId) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setTrip(data.trip);
-      }
-    } catch {
-      /* non-critical */
-    }
-  }, [token, tripId]);
-
-  // Fetch blocks (flattened) for total-cost summary + editing-block title lookup
-  const fetchBlocks = useCallback(async () => {
-    if (!token || !tripId) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/days`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const flat: MiniBlock[] = (data.days || []).flatMap((d: any) =>
-          (d.blocks || []).map((b: any) => ({
-            id: b.id,
-            title: b.title,
-            estimatedCost: b.estimatedCost,
-            currency: b.currency,
-          }))
-        );
-        setBlocks(flat);
-      }
-    } catch {
-      /* non-critical */
-    }
-  }, [token, tripId]);
-
-  useEffect(() => {
-    fetchMembers();
-    fetchTrip();
-    fetchBlocks();
-  }, [fetchMembers, fetchTrip, fetchBlocks]);
-
-  // Keep header cost + editing titles roughly in sync with real-time block changes
-  useEffect(() => {
-    if (!socket) return;
-    const refetch = () => fetchBlocks();
-    const events = ['block:created', 'block:updated', 'block:moved', 'block:deleted'];
-    events.forEach((e) => socket.on(e, refetch));
-    return () => events.forEach((e) => socket.off(e, refetch));
-  }, [socket, fetchBlocks]);
 
   // Track last-seen timestamps for members as they appear online
   const onlineMembersRef = useRef(onlineMembers);

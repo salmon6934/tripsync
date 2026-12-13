@@ -7,10 +7,12 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "test": "vitest --run",
+    "test:integration": "vitest --run --config vitest.integration.config.ts",
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:backfill-avatars": "dotenv -e ../../.env -- tsx src/scripts/backfill-avatar-ids.ts",
+    "bench": "dotenv -e ../../.env -- tsx src/scripts/bench.ts",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio"
   },
@@ -36,8 +38,10 @@
     "@types/express": "^5.0.6",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^20.11.0",
+    "@types/supertest": "^7.2.1",
     "drizzle-kit": "^0.31.10",
     "socket.io-client": "^4.8.3",
+    "supertest": "^7.3.2",
     "tsx": "^4.23.9",
     "vitest": "^4.1.10"
   }

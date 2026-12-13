@@ -2,6 +2,7 @@ import { Server as SocketIOServer, Socket } from 'socket.io';
 import {
   createBlock,
   updateBlock,
+  updateBlockWithCas,
   moveBlock,
   deleteBlock,
   CreateBlockInput,
@@ -14,9 +15,11 @@ import {
 } from '../validation/schemas.js';
 import { db } from '../db/index.js';
 import { activityBlocks } from '../db/schema.js';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { checkSocketRateLimit } from '../middleware/rate-limit.js';
 import { notifyTripMembers } from '../services/notification.service.js';
+import { getTripCurrency } from '../services/trip.service.js';
+import { requireSocketTripRole } from './authz.js';
 
 /**
  * Registers real-time block event handlers on a socket connection.
@@ -31,11 +34,12 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
    */
   socket.on('block:create', async (data: any, callback?: (response: any) => void) => {
     try {
-      const tripId = socket.data.tripId;
-      if (!tripId) {
-        callback?.({ error: 'NOT_IN_TRIP', message: 'You must join a trip first' });
+      const authz = await requireSocketTripRole(socket, ['owner', 'editor']);
+      if (!authz.ok) {
+        callback?.({ error: authz.error, message: authz.message });
         return;
       }
+      const { tripId } = authz;
 
       // Rate limit check
       if (!checkSocketRateLimit(userId)) {
@@ -50,10 +54,18 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
         return;
       }
 
-      const input = parsed.data as CreateBlockInput;
+      const tripCurrency = await getTripCurrency(tripId);
+      const input: CreateBlockInput = {
+        ...(parsed.data as CreateBlockInput),
+        currency: tripCurrency,
+      };
 
-      // Persist to DB
+      // Persist to DB (dayId must belong to tripId)
       const block = await createBlock(input.dayId, tripId, input, userId);
+      if (!block) {
+        callback?.({ error: 'DAY_NOT_FOUND', message: 'Day not found in this trip' });
+        return;
+      }
 
       // Acknowledge sender with success
       callback?.({ ok: true, block });
@@ -86,11 +98,12 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
    */
   socket.on('block:update', async (data: any, callback?: (response: any) => void) => {
     try {
-      const tripId = socket.data.tripId;
-      if (!tripId) {
-        callback?.({ error: 'NOT_IN_TRIP', message: 'You must join a trip first' });
+      const authz = await requireSocketTripRole(socket, ['owner', 'editor']);
+      if (!authz.ok) {
+        callback?.({ error: authz.error, message: authz.message });
         return;
       }
+      const { tripId } = authz;
 
       // Rate limit check
       if (!checkSocketRateLimit(userId)) {
@@ -98,7 +111,7 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
         return;
       }
 
-      const { blockId, updatedAt: clientUpdatedAt, ...updateData } = data || {};
+      const { blockId, baseVersion, updatedAt: clientUpdatedAt, ...updateData } = data || {};
 
       if (!blockId || typeof blockId !== 'string') {
         callback?.({ error: 'VALIDATION_ERROR', message: 'blockId is required' });
@@ -112,12 +125,41 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
         return;
       }
 
-      // Last-write-wins: check timestamp if provided
+      // Primary path: atomic integer version Compare-And-Swap
+      if (baseVersion !== undefined) {
+        if (typeof baseVersion !== 'number' || !Number.isInteger(baseVersion) || baseVersion < 1) {
+          callback?.({ error: 'VALIDATION_ERROR', message: 'baseVersion must be a positive integer' });
+          return;
+        }
+
+        const cas = await updateBlockWithCas(
+          blockId,
+          parsed.data as UpdateBlockInput,
+          baseVersion,
+          userId,
+          tripId
+        );
+
+        if (cas.status === 'not_found') {
+          callback?.({ error: 'BLOCK_NOT_FOUND', message: 'Block not found' });
+          return;
+        }
+        if (cas.status === 'conflict') {
+          callback?.({ error: 'CONFLICT', message: 'A newer version exists', block: cas.block });
+          return;
+        }
+
+        callback?.({ ok: true, block: cas.block });
+        socket.to(`trip:${tripId}`).emit('block:updated', { block: cas.block, userId });
+        return;
+      }
+
+      // Legacy fallback: timestamp check when baseVersion is omitted
       if (clientUpdatedAt) {
         const [existing] = await db
           .select({ updatedAt: activityBlocks.updatedAt })
           .from(activityBlocks)
-          .where(eq(activityBlocks.id, blockId));
+          .where(and(eq(activityBlocks.id, blockId), eq(activityBlocks.tripId, tripId)));
 
         if (!existing) {
           callback?.({ error: 'BLOCK_NOT_FOUND', message: 'Block not found' });
@@ -132,14 +174,14 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
           const [current] = await db
             .select()
             .from(activityBlocks)
-            .where(eq(activityBlocks.id, blockId));
+            .where(and(eq(activityBlocks.id, blockId), eq(activityBlocks.tripId, tripId)));
           callback?.({ error: 'CONFLICT', message: 'A newer version exists', block: current });
           return;
         }
       }
 
-      // Persist update
-      const block = await updateBlock(blockId, parsed.data as UpdateBlockInput, userId);
+      // Persist update (scoped to tripId)
+      const block = await updateBlock(blockId, parsed.data as UpdateBlockInput, userId, tripId);
       if (!block) {
         callback?.({ error: 'BLOCK_NOT_FOUND', message: 'Block not found' });
         return;
@@ -161,11 +203,12 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
    */
   socket.on('block:move', async (data: any, callback?: (response: any) => void) => {
     try {
-      const tripId = socket.data.tripId;
-      if (!tripId) {
-        callback?.({ error: 'NOT_IN_TRIP', message: 'You must join a trip first' });
+      const authz = await requireSocketTripRole(socket, ['owner', 'editor']);
+      if (!authz.ok) {
+        callback?.({ error: authz.error, message: authz.message });
         return;
       }
+      const { tripId } = authz;
 
       // Rate limit check
       if (!checkSocketRateLimit(userId)) {
@@ -180,20 +223,42 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
         return;
       }
 
-      const { blockId, targetDayId, targetPosition } = parsed.data;
+      const { blockId, targetDayId, beforeBlockId, afterBlockId, targetPosition } = parsed.data;
+      let rebalancedBlocks: any[] | undefined;
 
-      // Persist move
-      const block = await moveBlock(blockId, targetDayId, targetPosition, userId);
+      // Persist move (scoped to tripId)
+      const block = await moveBlock(
+        blockId,
+        targetDayId,
+        {
+          beforeBlockId,
+          afterBlockId,
+          targetPosition,
+          onRebalanced: (blocks) => {
+            rebalancedBlocks = blocks;
+          },
+        },
+        userId,
+        tripId
+      );
       if (!block) {
         callback?.({ error: 'BLOCK_NOT_FOUND', message: 'Block not found' });
         return;
       }
 
       // Acknowledge sender
-      callback?.({ ok: true, block });
+      callback?.({ ok: true, block, ...(rebalancedBlocks ? { rebalancedBlocks } : {}) });
 
-      // Broadcast to room excluding sender
-      socket.to(`trip:${tripId}`).emit('block:moved', { block, userId });
+      // Broadcast to room excluding sender (or full day reorder on rebalance)
+      if (rebalancedBlocks) {
+        io.to(`trip:${tripId}`).emit('day:reordered', {
+          dayId: targetDayId,
+          blocks: rebalancedBlocks,
+          userId,
+        });
+      } else {
+        socket.to(`trip:${tripId}`).emit('block:moved', { block, userId });
+      }
 
       // Create notifications for other trip members
       const notifications = await notifyTripMembers(
@@ -219,11 +284,12 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
    */
   socket.on('block:delete', async (data: any, callback?: (response: any) => void) => {
     try {
-      const tripId = socket.data.tripId;
-      if (!tripId) {
-        callback?.({ error: 'NOT_IN_TRIP', message: 'You must join a trip first' });
+      const authz = await requireSocketTripRole(socket, ['owner', 'editor']);
+      if (!authz.ok) {
+        callback?.({ error: authz.error, message: authz.message });
         return;
       }
+      const { tripId } = authz;
 
       // Rate limit check
       if (!checkSocketRateLimit(userId)) {
@@ -238,8 +304,8 @@ export function registerBlockHandlers(io: SocketIOServer, socket: Socket) {
         return;
       }
 
-      // Persist deletion
-      const block = await deleteBlock(blockId, userId);
+      // Persist deletion (scoped to tripId)
+      const block = await deleteBlock(blockId, userId, tripId);
       if (!block) {
         callback?.({ error: 'BLOCK_NOT_FOUND', message: 'Block not found' });
         return;

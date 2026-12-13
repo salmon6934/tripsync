@@ -33,7 +33,7 @@ This guide covers running TripSync in local development, running inside containe
    docker ps
    ```
    You should see:
-   - `tripsync-postgres` on port `5432`
+   - `tripsync-postgres` on port `5433` (mapped to container `5432`)
    - `tripsync-redis` on port `6379`
 
 4. **Configure environment variables**:
@@ -58,7 +58,7 @@ This guide covers running TripSync in local development, running inside containe
 
 | Variable | Description | Default / Example | Required In |
 | :--- | :--- | :--- | :--- |
-| `DATABASE_URL` | PostgreSQL connection URI | `postgresql://tripsync:tripsync_dev@localhost:5432/tripsync` | Server |
+| `DATABASE_URL` | PostgreSQL connection URI | `postgresql://tripsync:tripsync_dev@localhost:5433/tripsync` | Server |
 | `REDIS_URL` | Redis connection URI | `redis://localhost:6379` (or `rediss://...` with TLS for Upstash) | Server |
 | `PORT` | Express HTTP & Socket.io server port | `4000` | Server |
 | `NODE_ENV` | Environment mode | `development` or `production` | All |
@@ -142,3 +142,23 @@ TripSync is pre-configured with a `fly.toml` deployment configuration.
    - `NEXTAUTH_SECRET`: Identical to the secret configured on the Fly.io backend
    - `AUTH_TRUST_HOST`: `true`
 4. Deploy the project.
+
+
+---
+
+## 6. Production Migrations & Backup / Restore
+
+### Running Versioned Migrations (`drizzle-kit migrate`)
+In production, always apply committed SQL migrations in `apps/server/drizzle/` rather than `db:push`:
+```bash
+DATABASE_URL="postgresql://user:pass@host:5432/tripsync" npm run db:migrate --workspace=apps/server
+```
+
+### Backup & Restore (`pg_dump` / `pg_restore`)
+```bash
+# Create compressed custom-format backup
+pg_dump --format=custom --no-owner --file="tripsync_$(date +%Y%m%d).dump" "$DATABASE_URL"
+
+# Restore into target database
+pg_restore --clean --if-exists --no-owner --dbname="$DATABASE_URL" tripsync_YYYYMMDD.dump
+```

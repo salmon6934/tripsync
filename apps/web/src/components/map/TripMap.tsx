@@ -25,7 +25,7 @@ import {
   type MapPin,
 } from '@/lib/map-utils';
 import { formatTime, timezoneAbbreviation } from '@/lib/format';
-import { useSocket } from '@/hooks/useSocket';
+import { useTripData } from '@/components/TripDataProvider';
 import { useNearbySearch, type NearbyResult } from '@/hooks/useNearbySearch';
 import { AddActivityModal } from '@/components/itinerary/AddActivityModal';
 import { MapView } from './index';
@@ -75,18 +75,22 @@ interface ApiDay {
   blocks: ApiBlock[];
 }
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
-
 export function TripMap() {
   const { data: session } = useSession();
   const params = useParams();
   const tripId = params.id as string;
   const token = (session as { accessToken?: string } | null)?.accessToken;
 
-  const [days, setDays] = useState<ApiDay[]>([]);
-  const [timezone, setTimezone] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const {
+    trip,
+    days,
+    loadingDays: loading,
+    daysError: error,
+    refetchDays: fetchDays,
+    socket,
+  } = useTripData();
+  const timezone = trip?.timezone ?? null;
+
   const [hiddenDays, setHiddenDays] = useState<Set<number>>(new Set());
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   /** Nearby result currently being added to the itinerary (drives the modal). */
@@ -102,56 +106,6 @@ export function TripMap() {
     search: runNearbySearch,
     clear: clearNearby,
   } = useNearbySearch(token);
-
-  // ─── Data ────────────────────────────────────────────────────────────────
-
-  const fetchDays = useCallback(async () => {
-    if (!token) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/days`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) throw new Error('Failed to load map data');
-      const data = await res.json();
-      setDays(data.days ?? []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load map data');
-    } finally {
-      setLoading(false);
-    }
-  }, [token, tripId]);
-
-  const fetchTrip = useCallback(async () => {
-    if (!token) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setTimezone(data.trip?.timezone ?? null);
-      }
-    } catch {
-      /* non-critical: times just render without a tz suffix */
-    }
-  }, [token, tripId]);
-
-  useEffect(() => {
-    fetchDays();
-    fetchTrip();
-  }, [fetchDays, fetchTrip]);
-
-  // Keep pins in sync when collaborators change blocks while the map is open.
-  // `onReconnect` also refetches after a dropped connection, since any block
-  // events broadcast while we were offline are gone for good.
-  const { socket } = useSocket({ tripId, token, onReconnect: fetchDays });
-  useEffect(() => {
-    if (!socket) return;
-    const refetch = () => fetchDays();
-    const events = ['block:created', 'block:updated', 'block:moved', 'block:deleted'];
-    events.forEach((event) => socket.on(event, refetch));
-    return () => events.forEach((event) => socket.off(event, refetch));
-  }, [socket, fetchDays]);
 
   // ─── Derived map data ────────────────────────────────────────────────────
 
@@ -290,10 +244,18 @@ export function TripMap() {
           resolve({ ok: false, error: 'Not connected' });
           return;
         }
-        socket.emit('block:create', input, (res: { ok?: boolean; error?: string; message?: string }) => {
-          if (res?.ok) resolve({ ok: true });
-          else resolve({ ok: false, error: res?.message || res?.error || 'Failed to add activity' });
-        });
+        socket.timeout(10000).emit(
+          'block:create',
+          input,
+          (err: Error | null, res: { ok?: boolean; error?: string; message?: string }) => {
+            if (err) {
+              resolve({ ok: false, error: 'Request timed out' });
+              return;
+            }
+            if (res?.ok) resolve({ ok: true });
+            else resolve({ ok: false, error: res?.message || res?.error || 'Failed to add activity' });
+          }
+        );
       }),
     [socket]
   );

@@ -2,23 +2,15 @@
 
 import { useParams } from 'next/navigation';
 import { useSession } from 'next-auth/react';
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useMemo } from 'react';
 
 import { ExpenseCard } from '@/components/expenses/ExpenseCard';
 import { ExpenseForm, type ExpenseMember, type LinkableBlock } from '@/components/expenses/ExpenseForm';
 import { RecordPaymentModal, type PaymentDraft } from '@/components/expenses/RecordPaymentModal';
 import { SettleUp } from '@/components/expenses/SettleUp';
+import { useTripData } from '@/components/TripDataProvider';
 import { useExpenses, type ExpenseWithSplits } from '@/hooks/useExpenses';
-import { useSocket } from '@/hooks/useSocket';
 import { formatMoney, formatSignedMoney } from '@/lib/format';
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
-
-interface Member {
-  userId: string;
-  role: string;
-  userName: string;
-}
 
 export default function TripExpensesPage() {
   const { data: session } = useSession();
@@ -27,7 +19,7 @@ export default function TripExpensesPage() {
   const token = (session as any)?.accessToken as string | undefined;
   const currentUserId = (session as any)?.user?.id as string | undefined;
 
-  const { socket } = useSocket({ tripId, token });
+  const { trip, members, days, userRole, socket } = useTripData();
   const {
     expenses,
     summary,
@@ -41,57 +33,15 @@ export default function TripExpensesPage() {
     recordSettlement,
   } = useExpenses({ socket, tripId, token, currentUserId });
 
-  const [members, setMembers] = useState<Member[]>([]);
-  const [blocks, setBlocks] = useState<LinkableBlock[]>([]);
-  const [userRole, setUserRole] = useState<string | null>(null);
+  const blocks: LinkableBlock[] = useMemo(
+    () => days.flatMap((d) => d.blocks.map((b) => ({ id: b.id, title: b.title }))),
+    [days]
+  );
 
   const [view, setView] = useState<'expenses' | 'settle'>('expenses');
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<ExpenseWithSplits | null>(null);
   const [payment, setPayment] = useState<PaymentDraft | null>(null);
-
-  // Fetch trip members (needed for split targets + payer names + role gating).
-  const fetchMembers = useCallback(async () => {
-    if (!token || !tripId) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/members`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const list: Member[] = data.members || [];
-        setMembers(list);
-        const me = list.find((m) => m.userId === currentUserId);
-        if (me) setUserRole(me.role);
-      }
-    } catch {
-      /* non-critical */
-    }
-  }, [token, tripId, currentUserId]);
-
-  // Fetch blocks (flattened) for the "link to activity" selector + card labels.
-  const fetchBlocks = useCallback(async () => {
-    if (!token || !tripId) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/days`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const flat: LinkableBlock[] = (data.days || []).flatMap((d: any) =>
-          (d.blocks || []).map((b: any) => ({ id: b.id, title: b.title }))
-        );
-        setBlocks(flat);
-      }
-    } catch {
-      /* non-critical */
-    }
-  }, [token, tripId]);
-
-  useEffect(() => {
-    fetchMembers();
-    fetchBlocks();
-  }, [fetchMembers, fetchBlocks]);
 
   const canManage = userRole === 'owner' || userRole === 'editor';
 
@@ -112,8 +62,11 @@ export default function TripExpensesPage() {
     [members]
   );
 
-  // Trip currency: prefer the most recent expense's currency, default INR.
-  const tripCurrency = useMemo(() => expenses[0]?.currency || 'INR', [expenses]);
+  // Trip currency: authoritative trip setting -> summary -> most recent expense -> INR.
+  const tripCurrency = useMemo(
+    () => trip?.currency || summary?.currency || expenses[0]?.currency || 'INR',
+    [trip?.currency, summary?.currency, expenses]
+  );
 
   // The current user's net balance, derived from the summary. Memoized so it's
   // only recomputed when the balances (or the viewer) actually change.
@@ -308,6 +261,7 @@ export default function TripExpensesPage() {
           members={formMembers}
           blocks={blocks}
           currentUserId={currentUserId}
+          tripCurrency={tripCurrency}
           initial={editing ?? undefined}
           onSubmit={handleSubmit}
           onClose={closeForm}

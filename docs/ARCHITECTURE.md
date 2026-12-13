@@ -118,7 +118,7 @@ Repeatedly inserting between identical adjacent slots narrows the difference tow
 ### 3.2 Greedy Graph Debt Settlement Algorithm
 In a shared trip, members incur mutual debts across various expenses (e.g., Alice paid for dinner, Bob paid for hotel, Charlie paid for transit). This forms a directed cyclic graph with up to $O(N^2)$ debt edges.
 
-TripSync reduces group settlements to at most **$N - 1$ discrete transactions** using a greedy bipartite matching algorithm (`apps/server/src/services/expense.service.ts`):
+TripSync reduces group settlements to at most **$N - 1$ discrete transactions** using a sorted two-pointer greedy net-balance settlement algorithm (`apps/server/src/services/expense.service.ts`):
 
 ```mermaid
 flowchart TD
@@ -153,6 +153,14 @@ TripSync strictly enforces **integer minor units** (`amountMinor`, `owedMinor`, 
   $$\text{share}_M = \text{total} - \sum_{i=1}^{M-1} \text{share}_i$$
 This guarantees the fundamental invariant:
 $$\sum_{i=1}^M \text{owedMinor}_i \equiv \text{amountMinor}$$
+
+---
+
+### 3.4 Key Architectural Decisions & Trade-offs
+- **Fractional `double precision` Midpoint + Auto-Rebalance vs. LexoRank:** Midpoint arithmetic `(before + after) / 2` executes $O(1)$ single-row moves with native SQL `ORDER BY position ASC`. Server-side `FOR UPDATE` transactions detect gaps `< 1e-9` or concurrent collisions and automatically renormalize that day (`1.0, 2.0, ...`) via `day:reordered`.
+- **Two-Pointer Greedy Net-Balance Settlement ($O(N \log N)$) vs. Min-Cost Flow:** Exact minimum-edge cash flow is NP-hard (subset-sum reduction); sorted two-pointer greedy matching guarantees $\le N - 1$ transfers in $O(N \log N)$ with exact single-currency integer minor-unit conservation.
+- **Hybrid REST/Socket.io + Atomic `version` CAS vs. CRDTs:** Structured itinerary blocks and financial ledgers map naturally to PostgreSQL ACID transactions, atomic `WHERE version = $v` Compare-And-Swap conflict detection (`ConflictDialog`), and `@socket.io/redis-adapter` pub/sub fanout.
+- **Serialized OSM Geo-Proxy (`geocode.service.ts` / `nearby.service.ts`):** Isolates third-party Nominatim/Overpass limits behind a `1.1s` promise-chain queue, spatial grid rounding, negative-result Redis TTLs, and graceful cache-offline fallback.
 
 ---
 

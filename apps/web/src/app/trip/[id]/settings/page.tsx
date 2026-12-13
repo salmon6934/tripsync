@@ -1,32 +1,14 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { useSession } from 'next-auth/react';
 import { COMMON_TIMEZONES, suggestTimezoneFromDestination, timezoneAbbreviation } from '@/lib/format';
 import { FloatingInput } from '@/components/ui/floating-input';
 import { Avatar } from '@/components/ui/avatar';
+import { useTripData, type TripMemberInfo as Member } from '@/components/TripDataProvider';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
-
-interface Member {
-  id: string;
-  userId: string;
-  role: string;
-  userName: string;
-  userEmail: string;
-  userAvatarId: number | null;
-}
-
-interface TripDetails {
-  id: string;
-  title: string;
-  destination: string;
-  createdBy: string;
-  inviteCode: string;
-  coverImageUrl: string | null;
-  timezone: string | null;
-}
 
 // Warm avatar palette drawn from the semantic tokens (globals.css @theme).
 const avatarColors = [
@@ -96,10 +78,14 @@ export default function TripSettingsPage() {
   const token = (session as any)?.accessToken as string | undefined;
   const userId = session?.user?.id as string | undefined;
 
-  const [trip, setTrip] = useState<TripDetails | null>(null);
-  const [members, setMembers] = useState<Member[]>([]);
-  const [loadingTrip, setLoadingTrip] = useState(true);
-  const [isOwner, setIsOwner] = useState(false);
+  const {
+    trip,
+    members,
+    loadingTrip,
+    refetchTrip: fetchTrip,
+    refetchMembers: fetchMembers,
+  } = useTripData();
+  const isOwner = trip?.createdBy === userId;
 
   const [deleting, setDeleting] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -120,46 +106,12 @@ export default function TripSettingsPage() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
 
-  const fetchTrip = useCallback(async () => {
-    if (!token) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const t: TripDetails = data.trip;
-        setTrip(t);
-        setIsOwner(t.createdBy === userId);
-        setCoverUrl(t.coverImageUrl || '');
-        setTimezone(t.timezone || '');
-      }
-    } catch {
-      /* invite code / settings just won't show */
-    } finally {
-      setLoadingTrip(false);
-    }
-  }, [token, tripId, userId]);
-
-  const fetchMembers = useCallback(async () => {
-    if (!token) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/members`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setMembers(data.members || []);
-      }
-    } catch {
-      /* non-critical */
-    }
-  }, [token, tripId]);
-
   useEffect(() => {
-    fetchTrip();
-    fetchMembers();
-  }, [fetchTrip, fetchMembers]);
+    if (trip) {
+      setCoverUrl(trip.coverImageUrl || '');
+      setTimezone(trip.timezone || '');
+    }
+  }, [trip]);
 
   const inviteCode = trip?.inviteCode || '';
 

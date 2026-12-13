@@ -46,6 +46,7 @@ export interface SuggestedTransaction {
 
 export interface TripSummary {
   totalMinor: number;
+  currency?: string;
   memberBalances: MemberBalance[];
   settlements: SuggestedTransaction[];
 }
@@ -121,8 +122,10 @@ export function useExpenses({
   const [loading, setLoading] = useState(true);
   const [hasMore, setHasMore] = useState(false);
 
-  // Pending soft-delete timers keyed by expense id, for the undo window.
-  const pendingDeletes = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  // Pending soft-delete timers & commit callbacks keyed by expense id.
+  const pendingDeletes = useRef<
+    Map<string, { timer: ReturnType<typeof setTimeout>; commit: (keepalive?: boolean) => Promise<void> }>
+  >(new Map());
   // Cursor-based pagination: id of the oldest loaded expense. New expenses
   // prepend (never shifting the cursor), so keyset paging stays stable.
   const cursorRef = useRef<string | null>(null);
@@ -272,32 +275,37 @@ export function useExpenses({
       // Optimistically remove from the list.
       setExpenses((prev) => prev.filter((e) => e.id !== expense.id));
 
-      const commit = async () => {
+      const commit = async (keepalive = false) => {
         pendingDeletes.current.delete(expense.id);
         const res = await apiFetch(`/api/trips/${tripId}/expenses/${expense.id}`, {
           method: 'DELETE',
           token,
+          keepalive,
         });
         if (!res.ok) {
-          // Restore on failure.
-          setExpenses((prev) => [expense, ...prev].sort(sortByCreatedDesc));
-          toast.error('Failed to delete expense');
+          if (!keepalive) {
+            // Restore on failure when still mounted.
+            setExpenses((prev) => [expense, ...prev].sort(sortByCreatedDesc));
+            toast.error('Failed to delete expense');
+          }
           return;
         }
-        await fetchSettlements();
+        if (!keepalive) {
+          await fetchSettlements();
+        }
       };
 
-      const timer = setTimeout(commit, UNDO_WINDOW_MS);
-      pendingDeletes.current.set(expense.id, timer);
+      const timer = setTimeout(() => void commit(false), UNDO_WINDOW_MS);
+      pendingDeletes.current.set(expense.id, { timer, commit });
 
       toast('Expense deleted', {
         description: expense.title,
         action: {
           label: 'Undo',
           onClick: () => {
-            const t = pendingDeletes.current.get(expense.id);
-            if (t) {
-              clearTimeout(t);
+            const entry = pendingDeletes.current.get(expense.id);
+            if (entry) {
+              clearTimeout(entry.timer);
               pendingDeletes.current.delete(expense.id);
             }
             setExpenses((prev) => [expense, ...prev].sort(sortByCreatedDesc));
@@ -336,9 +344,13 @@ export function useExpenses({
 
   // Flush any pending deletes on unmount so they still persist.
   useEffect(() => {
-    const timers = pendingDeletes.current;
+    const pending = pendingDeletes.current;
     return () => {
-      timers.forEach((t) => clearTimeout(t));
+      for (const [, entry] of pending.entries()) {
+        clearTimeout(entry.timer);
+        void entry.commit(true);
+      }
+      pending.clear();
     };
   }, []);
 

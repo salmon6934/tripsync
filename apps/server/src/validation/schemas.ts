@@ -5,6 +5,17 @@ import { z } from 'zod';
 export const uuidSchema = z.string().uuid();
 export const emailSchema = z.string().email();
 export const dateSchema = z.coerce.date();
+export const httpUrlSchema = z
+  .string()
+  .url()
+  .refine((val) => {
+    try {
+      const protocol = new URL(val).protocol;
+      return protocol === 'http:' || protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'URL must use http or https protocol');
 
 // Auth schemas
 export const signupSchema = z.object({
@@ -44,6 +55,7 @@ export const upgradeGuestSchema = z.object({
 // destination typed by hand (no geocoding pick) still validates.
 const latitudeSchema = z.number().min(-90).max(90).nullable().optional();
 const longitudeSchema = z.number().min(-180).max(180).nullable().optional();
+const currencySchema = z.string().trim().toUpperCase().length(3, 'Currency must be a 3-letter ISO code');
 
 export const createTripSchema = z.object({
   title: z.string().min(1, 'Title is required').max(200),
@@ -52,6 +64,7 @@ export const createTripSchema = z.object({
   destinationLng: longitudeSchema,
   startDate: dateSchema,
   endDate: dateSchema,
+  currency: currencySchema.optional(),
 }).refine((data) => data.endDate >= data.startDate, {
   message: 'End date must be on or after start date',
   path: ['endDate'],
@@ -64,8 +77,9 @@ export const updateTripSchema = z.object({
   destinationLng: longitudeSchema,
   startDate: dateSchema.optional(),
   endDate: dateSchema.optional(),
-  coverImageUrl: z.string().url().max(2000).nullable().optional(),
+  coverImageUrl: httpUrlSchema.max(2000).nullable().optional(),
   timezone: z.string().max(100).nullable().optional(),
+  currency: currencySchema.optional(),
 });
 
 // Activity block schemas
@@ -90,7 +104,9 @@ export const updateBlockSchema = createBlockSchema.partial().omit({ dayId: true 
 export const moveBlockSchema = z.object({
   blockId: uuidSchema,
   targetDayId: uuidSchema,
-  targetPosition: z.number().min(0),
+  beforeBlockId: uuidSchema.nullable().optional(),
+  afterBlockId: uuidSchema.nullable().optional(),
+  targetPosition: z.number().min(0).optional(),
 });
 
 export const reorderBlocksSchema = z.object({
@@ -102,8 +118,8 @@ export const reorderBlocksSchema = z.object({
 export const createVoteOptionSchema = z.object({
   title: z.string().min(1).max(200),
   description: z.string().max(500).nullable().optional(),
-  link: z.string().url().nullable().optional(),
-  imageUrl: z.string().url().nullable().optional(),
+  link: httpUrlSchema.nullable().optional(),
+  imageUrl: httpUrlSchema.nullable().optional(),
 });
 
 export const createVoteSchema = z.object({
@@ -189,6 +205,10 @@ export const updateMemberRoleSchema = z.object({
   role: z.enum(['editor', 'viewer']),
 });
 
+export const presenceEditingSchema = z.object({
+  blockId: uuidSchema.nullable(),
+});
+
 // Validation helper middleware
 export function validate<T extends z.ZodType>(schema: T) {
   return (req: any, res: any, next: any) => {
@@ -201,6 +221,25 @@ export function validate<T extends z.ZodType>(schema: T) {
       });
     }
     req.body = result.data;
+    next();
+  };
+}
+
+/**
+ * Validates that each named route parameter is a valid UUID, returning 400
+ * VALIDATION_ERROR instead of letting Postgres throw a 500 cast error.
+ */
+export function validateUuidParam(...paramNames: string[]) {
+  return (req: any, res: any, next: any) => {
+    for (const name of paramNames) {
+      const value = req.params?.[name];
+      if (typeof value !== 'string' || !uuidSchema.safeParse(value).success) {
+        return res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: `Invalid ${name} format`,
+        });
+      }
+    }
     next();
   };
 }

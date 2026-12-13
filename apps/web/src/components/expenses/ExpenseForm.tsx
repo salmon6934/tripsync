@@ -28,6 +28,7 @@ interface ExpenseFormProps {
   members: ExpenseMember[];
   blocks: LinkableBlock[];
   currentUserId: string | undefined;
+  tripCurrency?: string;
   /** Existing expense for edit mode (pre-fills the form). */
   initial?: ExpenseWithSplits;
   onSubmit: (payload: ExpensePayload) => Promise<boolean>;
@@ -47,6 +48,7 @@ export function ExpenseForm({
   members,
   blocks,
   currentUserId,
+  tripCurrency = 'INR',
   initial,
   onSubmit,
   onClose,
@@ -89,7 +91,7 @@ export function ExpenseForm({
     : 0;
 
   const [title, setTitle] = useState(initial?.title ?? '');
-  const [currency, setCurrency] = useState(initial?.currency ?? 'INR');
+  const currency = initial?.currency ?? tripCurrency;
   const [amount, setAmount] = useState(
     initial ? toMajorString(initial.amountMinor, initial.currency) : ''
   );
@@ -282,9 +284,13 @@ export function ExpenseForm({
               <select
                 id="expense-currency"
                 value={currency}
-                onChange={(e) => setCurrency(e.target.value)}
-                className="mt-1 block w-full rounded-lg border border-border px-3 py-2 text-sm shadow-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                disabled
+                title="Expenses inherit the trip currency"
+                className="mt-1 block w-full cursor-not-allowed rounded-lg border border-border bg-muted px-3 py-2 text-sm text-muted-foreground shadow-sm"
               >
+                {CURRENCIES.includes(currency) ? null : (
+                  <option value={currency}>{currency}</option>
+                )}
                 {CURRENCIES.map((c) => (
                   <option key={c} value={c}>
                     {c}

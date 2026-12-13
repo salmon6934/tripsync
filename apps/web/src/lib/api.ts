@@ -1,4 +1,18 @@
+import { signOut } from 'next-auth/react';
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+
+let signingOutOnExpiry = false;
+
+/**
+ * Triggers a single NextAuth signOut redirect when the backend rejects the
+ * current JWT as expired or invalid.
+ */
+export function handleAuthExpired(): void {
+  if (typeof window === 'undefined' || signingOutOnExpiry) return;
+  signingOutOnExpiry = true;
+  void signOut({ callbackUrl: '/' });
+}
 
 /**
  * Fetch wrapper that adds the auth token to requests.
@@ -18,10 +32,16 @@ export async function apiFetch(
     fetchHeaders['Authorization'] = `Bearer ${token}`;
   }
 
-  return fetch(`${API_URL}${path}`, {
+  const res = await fetch(`${API_URL}${path}`, {
     headers: fetchHeaders,
     ...rest,
   });
+
+  if (res.status === 401 && token) {
+    handleAuthExpired();
+  }
+
+  return res;
 }
 
 /**
@@ -48,6 +68,7 @@ export async function createTripApi(
     destinationLng?: number | null;
     startDate: string;
     endDate: string;
+    currency?: string;
   }
 ) {
   const res = await apiFetch('/api/trips', {

@@ -1,7 +1,7 @@
 import { Router, Request, Response, RequestHandler } from 'express';
 import { authenticate } from '../middleware/auth.js';
 import { requireRole, requireMember } from '../middleware/rbac.js';
-import { validate, createVoteSchema, castVoteSchema } from '../validation/schemas.js';
+import { validate, validateUuidParam, uuidSchema, createVoteSchema, castVoteSchema } from '../validation/schemas.js';
 import {
   createPoll,
   castVote,
@@ -9,9 +9,21 @@ import {
   deletePoll,
   listPolls,
   getTallies,
+  getPollById,
   addWinnerToItinerary,
 } from '../services/voting.service.js';
+import { getMembership } from '../services/trip.service.js';
+import { notifyTripMembers } from '../services/notification.service.js';
+import { getIoInstance } from '../socket/io-instance.js';
 import { ErrorCodes } from '@tripsync/shared';
+
+function broadcastToTrip(tripId: string, event: string, payload: Record<string, unknown>): void {
+  try {
+    getIoInstance().to(`trip:${tripId}`).emit(event, payload);
+  } catch (err) {
+    console.error(`Failed to broadcast ${event}:`, err);
+  }
+}
 
 // ─── Trip-scoped vote routes (mounted on /api/trips) ─────────────────────────
 
@@ -45,7 +57,35 @@ tripVoteRoutes.post(
         }
       }
 
-      res.status(201).json({ vote: (result as any).vote, options: (result as any).options });
+      const createdVote = (result as any).vote;
+      const createdOptions = (result as any).options;
+
+      broadcastToTrip(tripId, 'vote:created', {
+        vote: createdVote,
+        options: createdOptions,
+        userId,
+      });
+
+      notifyTripMembers(
+        tripId,
+        userId,
+        'block_created',
+        'New poll created',
+        `A new poll was created: "${question}"`
+      )
+        .then((notifications) => {
+          try {
+            const io = getIoInstance();
+            for (const notif of notifications) {
+              io.to(`user:${notif.userId}`).emit('notification:new', notif);
+            }
+          } catch {
+            // Socket server may not be initialized
+          }
+        })
+        .catch(() => {});
+
+      res.status(201).json({ vote: createdVote, options: createdOptions });
     } catch (error) {
       console.error('Create poll error:', error);
       res.status(500).json({
@@ -66,8 +106,9 @@ tripVoteRoutes.get(
   async (req: Request, res: Response) => {
     try {
       const tripId = req.params.id as string;
+      const { userId } = req.auth!;
 
-      const polls = await listPolls(tripId);
+      const polls = await listPolls(tripId, userId);
       res.status(200).json({ votes: polls });
     } catch (error) {
       console.error('List polls error:', error);
@@ -85,12 +126,14 @@ tripVoteRoutes.get(
  */
 tripVoteRoutes.delete(
   '/:voteId',
+  validateUuidParam('voteId') as RequestHandler,
   requireRole('owner') as RequestHandler,
   async (req: Request, res: Response) => {
     try {
+      const tripId = req.params.id as string;
       const voteId = req.params.voteId as string;
 
-      const result = await deletePoll(voteId);
+      const result = await deletePoll(voteId, tripId);
 
       if ('error' in result) {
         res.status(404).json({
@@ -99,6 +142,11 @@ tripVoteRoutes.delete(
         });
         return;
       }
+
+      broadcastToTrip(tripId, 'vote:deleted', {
+        voteId,
+        userId: req.auth?.userId,
+      });
 
       res.status(200).json({ message: 'Poll deleted successfully' });
     } catch (error) {
@@ -115,12 +163,13 @@ tripVoteRoutes.delete(
 
 const votesRouter = Router();
 
-// All vote-scoped routes require authentication
+// All vote-scoped routes require authentication and valid UUID :id
 votesRouter.use(authenticate);
+votesRouter.use('/:id', validateUuidParam('id') as RequestHandler);
 
 /**
  * POST /api/votes/:id/respond
- * Cast a vote on a poll. Any authenticated user (membership checked by poll's trip).
+ * Cast a vote on a poll. Caller must be a member of the poll's trip.
  */
 votesRouter.post(
   '/:id/respond',
@@ -131,7 +180,22 @@ votesRouter.post(
       const voteId = req.params.id as string;
       const { optionId } = req.body;
 
-      const result = await castVote(voteId, optionId, userId);
+      const poll = await getPollById(voteId);
+      if (!poll) {
+        res.status(404).json({ code: 'VOTE_NOT_FOUND', message: 'Poll not found' });
+        return;
+      }
+
+      const membership = await getMembership(poll.tripId, userId);
+      if (!membership) {
+        res.status(403).json({
+          code: ErrorCodes.TRIP_PERMISSION_DENIED,
+          message: 'Permission denied',
+        });
+        return;
+      }
+
+      const result = await castVote(voteId, optionId, userId, poll.tripId);
 
       if ('error' in result) {
         if (result.error === ErrorCodes.VOTE_POLL_RESOLVED) {
@@ -148,6 +212,13 @@ votesRouter.post(
           });
           return;
         }
+        if (result.error === 'OPTION_NOT_FOUND') {
+          res.status(400).json({
+            code: 'VALIDATION_ERROR',
+            message: 'Option does not belong to this poll',
+          });
+          return;
+        }
         if (result.error === 'VOTE_NOT_FOUND') {
           res.status(404).json({
             code: 'VOTE_NOT_FOUND',
@@ -157,7 +228,15 @@ votesRouter.post(
         }
       }
 
-      res.status(201).json({ response: (result as any).response });
+      const tallies = await getTallies(voteId);
+      broadcastToTrip(poll.tripId, 'vote:cast', {
+        voteId,
+        optionId,
+        userId,
+        tallies,
+      });
+
+      res.status(201).json({ response: (result as any).response, tallies });
     } catch (error) {
       console.error('Cast vote error:', error);
       res.status(500).json({
@@ -170,13 +249,29 @@ votesRouter.post(
 
 /**
  * GET /api/votes/:id/tallies
- * Get vote tallies for a poll.
+ * Get vote tallies for a poll. Caller must be a member of the poll's trip.
  */
 votesRouter.get(
   '/:id/tallies',
   async (req: Request, res: Response) => {
     try {
+      const { userId } = req.auth!;
       const voteId = req.params.id as string;
+
+      const poll = await getPollById(voteId);
+      if (!poll) {
+        res.status(404).json({ code: 'VOTE_NOT_FOUND', message: 'Poll not found' });
+        return;
+      }
+
+      const membership = await getMembership(poll.tripId, userId);
+      if (!membership) {
+        res.status(403).json({
+          code: ErrorCodes.TRIP_PERMISSION_DENIED,
+          message: 'Permission denied',
+        });
+        return;
+      }
 
       const tallies = await getTallies(voteId);
       res.status(200).json({ tallies });
@@ -192,7 +287,7 @@ votesRouter.get(
 
 /**
  * PUT /api/votes/:id/resolve
- * Resolve a poll. Owner or poll creator.
+ * Resolve a poll. Trip owner or poll creator (while still a member).
  */
 votesRouter.put(
   '/:id/resolve',
@@ -202,21 +297,50 @@ votesRouter.put(
       const voteId = req.params.id as string;
       const { winningOptionId } = req.body;
 
-      if (!winningOptionId) {
+      if (!winningOptionId || !uuidSchema.safeParse(winningOptionId).success) {
         res.status(400).json({
           code: 'VALIDATION_ERROR',
-          message: 'winningOptionId is required',
+          message: 'Valid winningOptionId is required',
         });
         return;
       }
 
-      const result = await resolvePoll(voteId, winningOptionId, userId);
+      const poll = await getPollById(voteId);
+      if (!poll) {
+        res.status(404).json({ code: 'VOTE_NOT_FOUND', message: 'Poll not found' });
+        return;
+      }
+
+      const membership = await getMembership(poll.tripId, userId);
+      if (!membership || (membership.role !== 'owner' && poll.createdBy !== userId)) {
+        res.status(403).json({
+          code: ErrorCodes.TRIP_PERMISSION_DENIED,
+          message: 'Only the trip owner or poll creator can resolve this poll',
+        });
+        return;
+      }
+
+      const result = await resolvePoll(voteId, winningOptionId, userId, membership.role, poll.tripId);
 
       if ('error' in result) {
         if (result.error === 'VOTE_NOT_FOUND') {
           res.status(404).json({
             code: 'VOTE_NOT_FOUND',
             message: 'Poll not found',
+          });
+          return;
+        }
+        if (result.error === ErrorCodes.TRIP_PERMISSION_DENIED) {
+          res.status(403).json({
+            code: ErrorCodes.TRIP_PERMISSION_DENIED,
+            message: 'Only the trip owner or poll creator can resolve this poll',
+          });
+          return;
+        }
+        if (result.error === 'OPTION_NOT_FOUND') {
+          res.status(400).json({
+            code: 'VALIDATION_ERROR',
+            message: 'Winning option does not belong to this poll',
           });
           return;
         }
@@ -229,7 +353,15 @@ votesRouter.put(
         }
       }
 
-      res.status(200).json({ vote: (result as any).vote });
+      const resolvedVote = (result as any).vote;
+      broadcastToTrip(poll.tripId, 'vote:resolved', {
+        voteId,
+        winningOptionId,
+        vote: resolvedVote,
+        userId,
+      });
+
+      res.status(200).json({ vote: resolvedVote });
     } catch (error) {
       console.error('Resolve poll error:', error);
       res.status(500).json({
@@ -242,26 +374,49 @@ votesRouter.put(
 
 /**
  * POST /api/votes/:id/add-to-itinerary
- * Add the winning option to the itinerary as an activity block.
+ * Add the winning option to the itinerary as an activity block. Editor or Owner role required.
  */
 votesRouter.post(
   '/:id/add-to-itinerary',
   async (req: Request, res: Response) => {
     try {
+      const { userId } = req.auth!;
       const voteId = req.params.id as string;
       const { dayId } = req.body;
 
-      if (!dayId) {
+      if (!dayId || !uuidSchema.safeParse(dayId).success) {
         res.status(400).json({
           code: 'VALIDATION_ERROR',
-          message: 'dayId is required',
+          message: 'Valid dayId is required',
         });
         return;
       }
 
-      const result = await addWinnerToItinerary(voteId, dayId);
+      const poll = await getPollById(voteId);
+      if (!poll) {
+        res.status(404).json({ code: 'VOTE_NOT_FOUND', message: 'Poll not found' });
+        return;
+      }
+
+      const membership = await getMembership(poll.tripId, userId);
+      if (!membership || !['owner', 'editor'].includes(membership.role)) {
+        res.status(403).json({
+          code: ErrorCodes.TRIP_PERMISSION_DENIED,
+          message: 'Permission denied',
+        });
+        return;
+      }
+
+      const result = await addWinnerToItinerary(voteId, dayId, userId);
 
       if ('error' in result) {
+        if (result.error === 'DAY_NOT_FOUND') {
+          res.status(404).json({
+            code: 'DAY_NOT_FOUND',
+            message: 'Day not found in this trip',
+          });
+          return;
+        }
         res.status(400).json({
           code: result.error,
           message: result.error === 'VOTE_NOT_RESOLVED'

@@ -175,3 +175,15 @@ export async function cleanupStale(): Promise<void> {
   // and verify each member still has an active presence key.
   // For now, getOnlineMembers handles cleanup per-trip on read.
 }
+
+/**
+ * Gracefully closes the shared presence Redis client during shutdown.
+ */
+export async function closePresenceRedis(): Promise<void> {
+  if (!redisClient) return;
+  const current = redisClient;
+  redisClient = null;
+  await current.quit().catch(() => {
+    current.disconnect();
+  });
+}

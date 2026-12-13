@@ -94,7 +94,7 @@ npm ci
 ```bash
 npm run docker:up
 ```
-*Starts PostgreSQL on `localhost:5432` and Redis on `localhost:6379` with automatic container healthchecks.*
+*Starts PostgreSQL on `localhost:5433` (mapped to container `5432` to avoid host Postgres conflicts) and Redis on `localhost:6379` with automatic container healthchecks.*
 
 ### 3. Environment Configuration
 
@@ -106,7 +106,7 @@ cp .env.example .env
 
 Verify that default ports and connection strings match your local environment:
 ```env
-DATABASE_URL=postgresql://tripsync:tripsync_dev@localhost:5432/tripsync
+DATABASE_URL=postgresql://tripsync:tripsync_dev@localhost:5433/tripsync
 REDIS_URL=redis://localhost:6379
 PORT=4000
 NEXTAUTH_URL=http://localhost:3000
@@ -146,11 +146,26 @@ npm run dev
 TripSync maintains test suites powered by [Vitest](https://vitest.dev/):
 
 ```bash
-# Run unit & integration tests
+# Run all unit tests (server + web)
 npm run test
+
+# Run live PostgreSQL + Redis integration tests
+npm run test:integration --workspace=apps/server
+
+# Run SQL & latency benchmark against PostgreSQL
+npm run bench --workspace=apps/server
 
 # Run ESLint across monorepo workspaces
 npm run lint
+```
+
+### Verified Test & Benchmark Results
+- **Unit suites:** `173` server tests (`13` files) + `39` web tests (`2` files) passing.
+- **Real PostgreSQL 16 + Redis 7 integration suites:** `21` tests (`7` files) covering WebSocket/REST RBAC, cross-trip IDORs, concurrent fractional-index drags & auto-rebalance, `version` CAS conflicts, single-currency expenses, transactions, and multi-tab presence.
+- **SQL N+1 optimization (`bench.ts` on 6 members, 100 blocks, 100 multi-split expenses, 20 polls, 200 logs):**
+  - `getTripSummary`: `103` queries (`64.74 ms` p95) -> `4` queries (`1.47 ms` p95)
+  - `getExpenses(limit=20)`: `21` queries (`5.66 ms` p95) -> `2` queries (`2.37 ms` p95)
+  - `listPolls`: `3` queries (`2.44 ms` p95)
 
 # Check code formatting with Prettier
 npm run format:check

@@ -1,11 +1,35 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, beforeEach, vi } from 'vitest';
 import { createServer, Server as HttpServer } from 'http';
 import express from 'express';
 import { Server as SocketIOServer } from 'socket.io';
 import { io as ioClient, Socket as ClientSocket } from 'socket.io-client';
 import jwt from 'jsonwebtoken';
 import { JWT_SECRET } from '../middleware/auth.js';
+
+vi.mock('../services/trip.service.js', () => ({
+  getMembership: vi.fn(),
+}));
+
+vi.mock('../services/presence.service.js', () => ({
+  join: vi.fn().mockResolvedValue(undefined),
+  leave: vi.fn().mockResolvedValue(undefined),
+  heartbeat: vi.fn().mockResolvedValue(undefined),
+  getOnlineMembers: vi.fn().mockResolvedValue([]),
+  setEditingBlock: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../db/index.js', () => ({
+  db: {
+    select: vi.fn().mockReturnThis(),
+    from: vi.fn().mockReturnThis(),
+    where: vi.fn().mockResolvedValue([]),
+  },
+}));
+
+import { getMembership } from '../services/trip.service.js';
 import { initializeSocketServer } from './index.js';
+
+const mockedGetMembership = vi.mocked(getMembership);
 
 describe('Socket.io Server', () => {
   let httpServer: HttpServer;
@@ -41,6 +65,10 @@ describe('Socket.io Server', () => {
         resolve();
       });
     });
+  });
+
+  beforeEach(() => {
+    mockedGetMembership.mockResolvedValue({ role: 'editor' } as any);
   });
 
   afterEach(() => {
@@ -135,18 +163,21 @@ describe('Socket.io Server', () => {
     it('should join a trip room when client emits join:trip', async () => {
       const token = createValidToken();
       const client = connectClient(token);
-      const tripId = 'trip-abc-123';
+      const tripId = '11111111-1111-4111-8111-111111111111';
 
       await new Promise<void>((resolve, reject) => {
         client.on('connect', () => {
-          client.emit('join:trip', tripId);
-
-          setTimeout(() => {
-            const rooms = io.sockets.adapter.rooms.get(`trip:${tripId}`);
-            expect(rooms).toBeDefined();
-            expect(rooms!.size).toBeGreaterThanOrEqual(1);
-            resolve();
-          }, 50);
+          client.emit('join:trip', tripId, (ack: any) => {
+            try {
+              expect(ack.ok).toBe(true);
+              const rooms = io.sockets.adapter.rooms.get(`trip:${tripId}`);
+              expect(rooms).toBeDefined();
+              expect(rooms!.size).toBeGreaterThanOrEqual(1);
+              resolve();
+            } catch (err) {
+              reject(err);
+            }
+          });
         });
 
         client.on('connect_error', (err) => {
@@ -160,18 +191,15 @@ describe('Socket.io Server', () => {
     it('should leave room on disconnect', async () => {
       const token = createValidToken();
       const client = connectClient(token);
-      const tripId = 'trip-disconnect-test';
+      const tripId = '22222222-2222-4222-8222-222222222222';
 
       await new Promise<void>((resolve, reject) => {
         client.on('connect', () => {
-          client.emit('join:trip', tripId);
-
-          setTimeout(() => {
+          client.emit('join:trip', tripId, () => {
             const roomsBefore = io.sockets.adapter.rooms.get(`trip:${tripId}`);
             expect(roomsBefore).toBeDefined();
             expect(roomsBefore!.size).toBe(1);
 
-            // Listen for server-side disconnect before asserting
             const serverSockets = io.sockets.sockets;
             const socketId = Array.from(serverSockets.keys()).find((id) => {
               const s = serverSockets.get(id);
@@ -181,7 +209,6 @@ describe('Socket.io Server', () => {
             if (socketId) {
               const serverSocket = serverSockets.get(socketId)!;
               serverSocket.on('disconnect', () => {
-                // After server processes disconnect, room should be empty
                 setTimeout(() => {
                   const roomsAfter = io.sockets.adapter.rooms.get(`trip:${tripId}`);
                   expect(!roomsAfter || roomsAfter.size === 0).toBe(true);
@@ -191,7 +218,7 @@ describe('Socket.io Server', () => {
             }
 
             client.disconnect();
-          }, 50);
+          });
         });
 
         client.on('connect_error', (err) => {
@@ -203,7 +230,7 @@ describe('Socket.io Server', () => {
     });
 
     it('should handle multiple clients joining the same room', async () => {
-      const tripId = 'trip-multi-join';
+      const tripId = '33333333-3333-4333-8333-333333333333';
       const token1 = createValidToken('user-1', 'user1@example.com');
       const token2 = createValidToken('user-2', 'user2@example.com');
       const client1 = connectClient(token1);
@@ -215,8 +242,9 @@ describe('Socket.io Server', () => {
         client1.on('connect_error', (err) => reject(new Error(`Client1 failed: ${err.message}`)));
         client1.connect();
       });
-      client1.emit('join:trip', tripId);
-      await new Promise((r) => setTimeout(r, 50));
+      await new Promise<void>((resolve) => {
+        client1.emit('join:trip', tripId, () => resolve());
+      });
 
       // Verify first client joined
       let rooms = io.sockets.adapter.rooms.get(`trip:${tripId}`);
@@ -229,8 +257,9 @@ describe('Socket.io Server', () => {
         client2.on('connect_error', (err) => reject(new Error(`Client2 failed: ${err.message}`)));
         client2.connect();
       });
-      client2.emit('join:trip', tripId);
-      await new Promise((r) => setTimeout(r, 50));
+      await new Promise<void>((resolve) => {
+        client2.emit('join:trip', tripId, () => resolve());
+      });
 
       // Verify both clients in room
       rooms = io.sockets.adapter.rooms.get(`trip:${tripId}`);
@@ -244,9 +273,8 @@ describe('Socket.io Server', () => {
 
       await new Promise<void>((resolve, reject) => {
         client.on('connect', () => {
-          // Emit with empty string - should be ignored
           client.emit('join:trip', '');
-          // Emit with non-string - should be ignored
+          client.emit('join:trip', 'not-a-uuid');
           client.emit('join:trip', null);
 
           setTimeout(() => {
@@ -263,6 +291,25 @@ describe('Socket.io Server', () => {
 
         client.connect();
       });
+    });
+
+    it('should reject join:trip when user is not a member of the trip', async () => {
+      mockedGetMembership.mockResolvedValueOnce(null);
+      const token = createValidToken('outsider', 'outsider@example.com');
+      const client = connectClient(token);
+      const tripId = '44444444-4444-4444-8444-444444444444';
+
+      const ack = await new Promise<any>((resolve, reject) => {
+        client.on('connect', () => {
+          client.emit('join:trip', tripId, (response: any) => resolve(response));
+        });
+        client.on('connect_error', (err) => reject(new Error(`Connection failed: ${err.message}`)));
+        client.connect();
+      });
+
+      expect(ack.error).toBe('TRIP_PERMISSION_DENIED');
+      const rooms = io.sockets.adapter.rooms.get(`trip:${tripId}`);
+      expect(!rooms || rooms.size === 0).toBe(true);
     });
   });
 });

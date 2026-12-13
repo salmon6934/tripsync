@@ -19,8 +19,7 @@ import { AddActivityModal, ActivityFormValues } from './AddActivityModal';
 import { DaySelectorModal } from './DaySelectorModal';
 import { ConflictDialog, ConflictData } from './ConflictDialog';
 import type { BlockData, MemberInfo } from './SortableBlock';
-import { useSocket } from '../../hooks/useSocket';
-import { useTripSync } from '../../hooks/useTripSync';
+import { useTripData } from '../TripDataProvider';
 import type { ActivityCategory } from '@tripsync/shared';
 import { Bed, MapPinned, Navigation2, Utensils, type LucideIcon } from 'lucide-react';
 import { timezoneAbbreviation } from '@/lib/format';
@@ -40,8 +39,6 @@ const CATEGORIES: { key: ActivityCategory; label: string; icon: LucideIcon }[] =
   { key: 'activity', label: 'Activity', icon: MapPinned },
 ];
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
-
 export function ItineraryBoard() {
   const { data: session } = useSession();
   const params = useParams();
@@ -49,16 +46,30 @@ export function ItineraryBoard() {
   const token = (session as any)?.accessToken as string | undefined;
   const currentUserId = session?.user?.id as string | undefined;
 
-  const [days, setDays] = useState<DayData[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const {
+    trip,
+    members: rawMembers,
+    days,
+    userRole: role,
+    loadingDays: loading,
+    daysError: error,
+    refetchDays: fetchDays,
+    socket,
+    status,
+    tripSync,
+  } = useTripData();
+
   const [addModalDayId, setAddModalDayId] = useState<string | null>(null);
 
-  // Members (for attribution, role gating)
-  const [members, setMembers] = useState<Map<string, MemberInfo>>(new Map());
-  const [memberCount, setMemberCount] = useState(0);
-  const [role, setRole] = useState<string | null>(null);
-  const [timezone, setTimezone] = useState<string | null>(null);
+  const members = useMemo(() => {
+    const map = new Map<string, MemberInfo>();
+    for (const m of rawMembers) {
+      map.set(m.userId, { name: m.userName, avatarId: m.userAvatarId });
+    }
+    return map;
+  }, [rawMembers]);
+  const memberCount = rawMembers.length;
+  const timezone = trip?.timezone ?? null;
 
   // Toolbar / view state
   const [searchQuery, setSearchQuery] = useState('');
@@ -69,7 +80,11 @@ export function ItineraryBoard() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   // Modals
-  const [editState, setEditState] = useState<{ block: BlockData; baseUpdatedAt: string } | null>(null);
+  const [editState, setEditState] = useState<{
+    block: BlockData;
+    baseUpdatedAt: string;
+    baseVersion?: number;
+  } | null>(null);
   const [duplicateSource, setDuplicateSource] = useState<BlockData | null>(null);
   const [bulkMoveOpen, setBulkMoveOpen] = useState(false);
   const [conflict, setConflict] = useState<ConflictData | null>(null);
@@ -86,75 +101,11 @@ export function ItineraryBoard() {
     useSensor(KeyboardSensor)
   );
 
-  // ─── Data fetching ───────────────────────────────────────────────────────
+  const { createBlock, moveBlock, deleteBlock, saveEdit, forceUpdate, applyServerBlock, duplicateBlock } =
+    tripSync;
 
-  const fetchDays = useCallback(async () => {
-    if (!token) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/days`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) throw new Error('Failed to fetch itinerary');
-      const data = await res.json();
-      setDays(data.days);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load itinerary');
-    } finally {
-      setLoading(false);
-    }
-  }, [token, tripId]);
-
-  const fetchMembers = useCallback(async () => {
-    if (!token) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}/members`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const map = new Map<string, MemberInfo>();
-        for (const m of data.members || []) {
-          map.set(m.userId, { name: m.userName, avatarId: m.userAvatarId });
-          if (m.userId === currentUserId) setRole(m.role);
-        }
-        setMembers(map);
-        setMemberCount((data.members || []).length);
-      }
-    } catch {
-      /* non-critical */
-    }
-  }, [token, tripId, currentUserId]);
-
-  const fetchTrip = useCallback(async () => {
-    if (!token) return;
-    try {
-      const res = await fetch(`${API_URL}/api/trips/${tripId}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setTimezone(data.trip?.timezone ?? null);
-      }
-    } catch {
-      /* non-critical */
-    }
-  }, [token, tripId]);
-
-  useEffect(() => {
-    fetchDays();
-    fetchMembers();
-    fetchTrip();
-  }, [fetchDays, fetchMembers, fetchTrip]);
-
-  /**
-   * Deep link support for `?block=<id>` (used by the map's "Go to Itinerary"
-   * link): once the days have loaded, expand the target block and scroll it
-   * into view. Runs once per block id so it doesn't fight the user afterwards.
-   */
   const [deepLinkBlockId, setDeepLinkBlockId] = useState<string | null>(null);
   useEffect(() => {
-    // Read from `location` rather than `useSearchParams` so this client
-    // component doesn't need a Suspense boundary at build time.
     setDeepLinkBlockId(new URLSearchParams(window.location.search).get('block'));
   }, []);
 
@@ -168,19 +119,12 @@ export function ItineraryBoard() {
 
     handledDeepLinkRef.current = deepLinkBlockId;
     setExpandedBlockId(deepLinkBlockId);
-    // Wait a frame so the expanded card is laid out before scrolling.
     requestAnimationFrame(() => {
       document
         .getElementById(`block-${deepLinkBlockId}`)
         ?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
     });
   }, [deepLinkBlockId, loading, days]);
-
-  // Socket connection with auto-reconnect + resync
-  const { socket, status } = useSocket({ tripId, token, onReconnect: fetchDays });
-
-  const { createBlock, moveBlock, deleteBlock, saveEdit, forceUpdate, applyServerBlock, duplicateBlock } =
-    useTripSync({ socket, days, setDays });
 
   // ─── Presence editing (block locks) ──────────────────────────────────────
 
@@ -289,27 +233,66 @@ export function ItineraryBoard() {
 
     const sourceDay = findDayContainingBlock(activeBlockId);
     if (!sourceDay) return;
-    const movedBlock = sourceDay.blocks.find((b) => b.id === activeBlockId);
-    const originalPosition = movedBlock?.position ?? 1;
+    const oldIndex = sourceDay.blocks.findIndex((b) => b.id === activeBlockId);
+    const prevBeforeId = oldIndex > 0 ? sourceDay.blocks[oldIndex - 1].id : null;
+    const prevAfterId =
+      oldIndex >= 0 && oldIndex < sourceDay.blocks.length - 1
+        ? sourceDay.blocks[oldIndex + 1].id
+        : null;
 
     const targetDay = findDayContainingBlock(overId) || days.find((d) => d.id === overId);
     if (!targetDay) return;
 
     if (sourceDay.id === targetDay.id) {
-      const oldIndex = sourceDay.blocks.findIndex((b) => b.id === activeBlockId);
       const newIndex = sourceDay.blocks.findIndex((b) => b.id === overId);
       if (oldIndex === -1 || newIndex === -1 || oldIndex === newIndex) return;
 
       const newBlocks = arrayMove(sourceDay.blocks, oldIndex, newIndex);
-      setDays((prev) => prev.map((d) => (d.id === sourceDay.id ? { ...d, blocks: newBlocks } : d)));
+      const beforeBlock = newIndex > 0 ? newBlocks[newIndex - 1] : null;
+      const afterBlock = newIndex < newBlocks.length - 1 ? newBlocks[newIndex + 1] : null;
+      const beforePos = beforeBlock?.position ?? null;
+      const afterPos = afterBlock?.position ?? null;
+      const optimisticPos =
+        beforePos === null && afterPos === null
+          ? 1
+          : beforePos === null
+            ? afterPos! / 2
+            : afterPos === null
+              ? beforePos + 1
+              : (beforePos + afterPos) / 2;
 
-      const result = await moveBlock(activeBlockId, sourceDay.id, newIndex + 1);
+      const result = await moveBlock(
+        activeBlockId,
+        sourceDay.id,
+        beforeBlock?.id ?? null,
+        afterBlock?.id ?? null,
+        optimisticPos
+      );
       if (!result.ok) fetchDays();
     } else {
-      const overBlockIndex = targetDay.blocks.findIndex((b) => b.id === overId);
-      const targetPosition = overBlockIndex >= 0 ? overBlockIndex + 1 : targetDay.blocks.length + 1;
+      const targetWithoutActive = targetDay.blocks.filter((b) => b.id !== activeBlockId);
+      const overBlockIndex = targetWithoutActive.findIndex((b) => b.id === overId);
+      const insertIdx = overBlockIndex >= 0 ? overBlockIndex : targetWithoutActive.length;
+      const beforeBlock = insertIdx > 0 ? targetWithoutActive[insertIdx - 1] : null;
+      const afterBlock = insertIdx < targetWithoutActive.length ? targetWithoutActive[insertIdx] : null;
+      const beforePos = beforeBlock?.position ?? null;
+      const afterPos = afterBlock?.position ?? null;
+      const optimisticPos =
+        beforePos === null && afterPos === null
+          ? 1
+          : beforePos === null
+            ? afterPos! / 2
+            : afterPos === null
+              ? beforePos + 1
+              : (beforePos + afterPos) / 2;
 
-      const result = await moveBlock(activeBlockId, targetDay.id, targetPosition);
+      const result = await moveBlock(
+        activeBlockId,
+        targetDay.id,
+        beforeBlock?.id ?? null,
+        afterBlock?.id ?? null,
+        optimisticPos
+      );
       if (!result.ok) {
         fetchDays();
         return;
@@ -322,7 +305,7 @@ export function ItineraryBoard() {
         action: {
           label: 'Undo',
           onClick: async () => {
-            const undo = await moveBlock(activeBlockId, sourceDayId, originalPosition);
+            const undo = await moveBlock(activeBlockId, sourceDayId, prevBeforeId, prevAfterId);
             if (!undo.ok) fetchDays();
           },
         },
@@ -381,7 +364,7 @@ export function ItineraryBoard() {
 
   const openEdit = useCallback(
     (block: BlockData) => {
-      setEditState({ block, baseUpdatedAt: block.updatedAt });
+      setEditState({ block, baseUpdatedAt: block.updatedAt, baseVersion: block.version });
       setMyEditing(block.id);
     },
     [setMyEditing]
@@ -394,7 +377,12 @@ export function ItineraryBoard() {
 
   async function handleSaveEdit(updates: Partial<ActivityFormValues>) {
     if (!editState) return { ok: false as const };
-    const result = await saveEdit(editState.block.id, updates as Record<string, unknown>, editState.baseUpdatedAt);
+    const result = await saveEdit(
+      editState.block.id,
+      updates as Record<string, unknown>,
+      editState.baseUpdatedAt,
+      editState.baseVersion
+    );
     if (result.conflict && result.theirs) {
       setConflict({
         mine: { ...(updates as ActivityFormValues) },
@@ -427,17 +415,21 @@ export function ItineraryBoard() {
       estimatedCost,
       description,
     } = conflict.mine;
-    await forceUpdate(conflict.theirs.id, {
-      title,
-      category,
-      startTime,
-      endTime,
-      locationName,
-      latitude,
-      longitude,
-      estimatedCost,
-      description,
-    });
+    await forceUpdate(
+      conflict.theirs.id,
+      {
+        title,
+        category,
+        startTime,
+        endTime,
+        locationName,
+        latitude,
+        longitude,
+        estimatedCost,
+        description,
+      },
+      conflict.theirs.version
+    );
     setConflict(null);
   }
   function handleKeepTheirs() {
@@ -447,7 +439,11 @@ export function ItineraryBoard() {
   }
   async function handleMerge(merged: Partial<ActivityFormValues>) {
     if (!conflict) return;
-    await forceUpdate(conflict.theirs.id, merged as Record<string, unknown>);
+    await forceUpdate(
+      conflict.theirs.id,
+      merged as Record<string, unknown>,
+      conflict.theirs.version
+    );
     setConflict(null);
   }
 
@@ -488,14 +484,18 @@ export function ItineraryBoard() {
   async function handleBulkMove(targetDayId: string) {
     setBulkMoveOpen(false);
     const targetDay = days.find((d) => d.id === targetDayId);
-    const base = targetDay ? targetDay.blocks.length : 0;
-    const ids = Array.from(selectedIds);
+    const ids = Array.from(selectedIds).filter((id) => !targetDay?.blocks.some((b) => b.id === id));
+    let beforeId: string | null =
+      targetDay && targetDay.blocks.length > 0
+        ? targetDay.blocks[targetDay.blocks.length - 1].id
+        : null;
     for (let i = 0; i < ids.length; i++) {
-      const result = await moveBlock(ids[i], targetDayId, base + i + 1);
+      const result = await moveBlock(ids[i], targetDayId, beforeId, null);
       if (!result.ok) {
         fetchDays();
         break;
       }
+      beforeId = ids[i];
     }
     toast.success(`Moved ${ids.length} ${ids.length === 1 ? 'activity' : 'activities'}`);
     exitSelectMode();

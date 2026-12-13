@@ -1,11 +1,16 @@
 import { Router, Request, Response, RequestHandler } from 'express';
+import { and, eq } from 'drizzle-orm';
+import { db } from '../db/index.js';
+import { activityBlocks } from '../db/schema.js';
 import { requireRole, requireMember } from '../middleware/rbac.js';
 import {
   validate,
+  validateUuidParam,
   createExpenseSchema,
   updateExpenseSchema,
   recordSettlementSchema,
 } from '../validation/schemas.js';
+import { getMembership } from '../services/trip.service.js';
 import {
   createExpense,
   getExpenses,
@@ -50,6 +55,20 @@ tripExpenseRoutes.post(
   async (req: Request, res: Response) => {
     try {
       const tripId = req.params.id as string;
+
+      if (typeof req.body.activityBlockId === 'string') {
+        const [block] = await db
+          .select({ id: activityBlocks.id })
+          .from(activityBlocks)
+          .where(and(eq(activityBlocks.id, req.body.activityBlockId), eq(activityBlocks.tripId, tripId)));
+        if (!block) {
+          res.status(404).json({
+            code: 'BLOCK_NOT_FOUND',
+            message: 'Activity block not found in this trip',
+          });
+          return;
+        }
+      }
 
       const result = await createExpense(tripId, req.body);
 
@@ -133,6 +152,7 @@ tripExpenseRoutes.get(
  */
 tripExpenseRoutes.put(
   '/:expenseId',
+  validateUuidParam('expenseId') as RequestHandler,
   requireRole('owner', 'editor') as RequestHandler,
   validate(updateExpenseSchema) as RequestHandler,
   async (req: Request, res: Response) => {
@@ -140,6 +160,20 @@ tripExpenseRoutes.put(
       const tripId = req.params.id as string;
       const expenseId = req.params.expenseId as string;
       const actorId = req.auth?.userId;
+
+      if (typeof req.body.activityBlockId === 'string') {
+        const [block] = await db
+          .select({ id: activityBlocks.id })
+          .from(activityBlocks)
+          .where(and(eq(activityBlocks.id, req.body.activityBlockId), eq(activityBlocks.tripId, tripId)));
+        if (!block) {
+          res.status(404).json({
+            code: 'BLOCK_NOT_FOUND',
+            message: 'Activity block not found in this trip',
+          });
+          return;
+        }
+      }
 
       const result = await updateExpense(expenseId, { ...req.body, actorId }, tripId);
 
@@ -190,6 +224,7 @@ tripExpenseRoutes.put(
  */
 tripExpenseRoutes.delete(
   '/:expenseId',
+  validateUuidParam('expenseId') as RequestHandler,
   requireRole('owner', 'editor') as RequestHandler,
   async (req: Request, res: Response) => {
     try {
@@ -298,6 +333,18 @@ tripSettlementRoutes.post(
     try {
       const tripId = req.params.id as string;
       const { fromUserId, toUserId, amountMinor, note } = req.body;
+
+      const [fromMember, toMember] = await Promise.all([
+        getMembership(tripId, fromUserId),
+        getMembership(tripId, toUserId),
+      ]);
+      if (!fromMember || !toMember) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Both settlement participants must be members of this trip',
+        });
+        return;
+      }
 
       const settlement = await recordSettlement(
         tripId,

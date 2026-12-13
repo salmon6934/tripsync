@@ -1,7 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import { env } from '../config/env.js';
 
-const JWT_SECRET = process.env.NEXTAUTH_SECRET || 'dev-secret-change-in-production';
+const JWT_SECRET = env.JWT_SECRET;
 
 export interface AuthPayload {
   userId: string;

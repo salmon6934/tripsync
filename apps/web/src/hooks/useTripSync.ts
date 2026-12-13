@@ -2,6 +2,7 @@
 
 import { useEffect, useCallback, useRef } from 'react';
 import { Socket } from 'socket.io-client';
+import { toast } from 'sonner';
 import type { BlockData } from '../components/itinerary/SortableBlock';
 import { useOptimisticUpdate } from './useOptimisticUpdate';
 
@@ -30,6 +31,7 @@ interface UseTripSyncOptions {
   socket: Socket | null;
   days: DayData[];
   setDays: React.Dispatch<React.SetStateAction<DayData[]>>;
+  onResync?: () => void;
 }
 
 /**
@@ -37,8 +39,10 @@ interface UseTripSyncOptions {
  * Provides mutation functions that emit socket events with acknowledgement callbacks
  * and apply optimistic updates.
  */
-export function useTripSync({ socket, days, setDays }: UseTripSyncOptions) {
+export function useTripSync({ socket, days, setDays, onResync }: UseTripSyncOptions) {
   const { applyOptimistic } = useOptimisticUpdate(setDays);
+  const onResyncRef = useRef(onResync);
+  onResyncRef.current = onResync;
 
   // Per-block debounce state for batching rapid successive `block:update` emits.
   const pendingUpdates = useRef<Map<string, PendingBlockUpdate>>(new Map());
@@ -94,16 +98,28 @@ export function useTripSync({ socket, days, setDays }: UseTripSyncOptions) {
       );
     }
 
+    function handleDayReordered({ dayId, blocks }: { dayId: string; blocks: BlockData[] }) {
+      setDays((prev) =>
+        prev.map((day) =>
+          day.id === dayId
+            ? { ...day, blocks: [...blocks].sort((a, b) => a.position - b.position) }
+            : day,
+        ),
+      );
+    }
+
     socket.on('block:created', handleBlockCreated);
     socket.on('block:updated', handleBlockUpdated);
     socket.on('block:moved', handleBlockMoved);
     socket.on('block:deleted', handleBlockDeleted);
+    socket.on('day:reordered', handleDayReordered);
 
     return () => {
       socket.off('block:created', handleBlockCreated);
       socket.off('block:updated', handleBlockUpdated);
       socket.off('block:moved', handleBlockMoved);
       socket.off('block:deleted', handleBlockDeleted);
+      socket.off('day:reordered', handleDayReordered);
     };
   }, [socket, setDays]);
 
@@ -115,14 +131,18 @@ export function useTripSync({ socket, days, setDays }: UseTripSyncOptions) {
   function emitWithAck(
     event: string,
     data: unknown,
-  ): Promise<{ ok?: boolean; error?: string; block?: BlockData }> {
+  ): Promise<{ ok?: boolean; error?: string; block?: BlockData; rebalancedBlocks?: BlockData[] }> {
     return new Promise((resolve) => {
       if (!socket || !socket.connected) {
         resolve({ error: 'Not connected' });
         return;
       }
-      socket.emit(event, data, (response: any) => {
-        resolve(response);
+      socket.timeout(10000).emit(event, data, (err: Error | null, response: any) => {
+        if (err) {
+          resolve({ error: 'Request timed out' });
+          return;
+        }
+        resolve(response ?? { error: 'No response from server' });
       });
     });
   }
@@ -158,6 +178,7 @@ export function useTripSync({ socket, days, setDays }: UseTripSyncOptions) {
         estimatedCost: input.estimatedCost ?? null,
         currency: 'INR',
         position: Date.now(), // Will be corrected by server
+        version: 1,
         createdBy: '',
         lastEditedBy: null,
         updatedAt: new Date().toISOString(),
@@ -231,16 +252,31 @@ export function useTripSync({ socket, days, setDays }: UseTripSyncOptions) {
   );
 
   // Flush any still-pending debounced updates when the hook unmounts so a batch
-  // that hasn't fired yet isn't silently dropped.
+  // that hasn't fired yet isn't silently dropped or falsely resolved ok.
   useEffect(() => {
     const pending = pendingUpdates.current;
     return () => {
       for (const [blockId, entry] of pending.entries()) {
         clearTimeout(entry.timer);
-        if (socket && socket.connected) {
-          socket.emit('block:update', { blockId, ...entry.updates });
+        if (!socket || !socket.connected) {
+          toast.error('Disconnected — pending edit could not be saved');
+          onResyncRef.current?.();
+          entry.resolvers.forEach((r) => r({ ok: false, error: 'Not connected' }));
+          continue;
         }
-        entry.resolvers.forEach((r) => r({ ok: true }));
+        socket
+          .timeout(10000)
+          .emit('block:update', { blockId, ...entry.updates }, (err: Error | null, res: any) => {
+            if (err || !res?.ok) {
+              toast.error('Failed to save pending edit');
+              onResyncRef.current?.();
+              entry.resolvers.forEach((r) =>
+                r({ ok: false, error: err ? 'Request timed out' : res?.error || 'Update failed' })
+              );
+              return;
+            }
+            entry.resolvers.forEach((r) => r({ ok: true }));
+          });
       }
       pending.clear();
     };
@@ -250,32 +286,76 @@ export function useTripSync({ socket, days, setDays }: UseTripSyncOptions) {
     async (
       blockId: string,
       targetDayId: string,
-      targetPosition: number,
+      beforeBlockId: string | null,
+      afterBlockId: string | null,
+      optimisticPosition?: number,
     ): Promise<{ ok: boolean; error?: string }> => {
-      return applyOptimistic(
+      const result = await applyOptimistic(
         (prev) => {
           let movedBlock: BlockData | undefined;
           const withoutBlock = prev.map((day) => {
             const block = day.blocks.find((b) => b.id === blockId);
-            if (block) movedBlock = { ...block, dayId: targetDayId, position: targetPosition };
+            if (block) movedBlock = { ...block, dayId: targetDayId };
             return { ...day, blocks: day.blocks.filter((b) => b.id !== blockId) };
           });
 
           if (!movedBlock) return prev;
 
           return withoutBlock.map((day) => {
-            if (day.id === targetDayId) {
-              const newBlocks = [...day.blocks];
-              newBlocks.splice(targetPosition - 1, 0, movedBlock!);
-              return { ...day, blocks: newBlocks };
+            if (day.id !== targetDayId) return day;
+
+            let nextPos = optimisticPosition;
+            if (nextPos === undefined) {
+              const before = beforeBlockId ? day.blocks.find((b) => b.id === beforeBlockId)?.position ?? null : null;
+              const after = afterBlockId ? day.blocks.find((b) => b.id === afterBlockId)?.position ?? null : null;
+              if (before === null && after === null) nextPos = day.blocks.length > 0 ? day.blocks[day.blocks.length - 1].position + 1 : 1;
+              else if (before === null) nextPos = after! / 2;
+              else if (after === null) nextPos = before + 1;
+              else nextPos = (before + after) / 2;
             }
-            return day;
+
+            const updated = { ...movedBlock!, position: nextPos };
+            return {
+              ...day,
+              blocks: [...day.blocks, updated].sort((a, b) => a.position - b.position),
+            };
           });
         },
-        () => emitWithAck('block:move', { blockId, targetDayId, targetPosition }),
+        async () => {
+          const response = await emitWithAck('block:move', {
+            blockId,
+            targetDayId,
+            beforeBlockId,
+            afterBlockId,
+          });
+          if (response.ok) {
+            if (response.rebalancedBlocks) {
+              const sorted = [...response.rebalancedBlocks].sort((a, b) => a.position - b.position);
+              setDays((prev) =>
+                prev.map((d) => (d.id === targetDayId ? { ...d, blocks: sorted } : d)),
+              );
+            } else if (response.block) {
+              const serverBlock = response.block;
+              setDays((prev) =>
+                prev.map((d) =>
+                  d.id === targetDayId
+                    ? {
+                        ...d,
+                        blocks: d.blocks
+                          .map((b) => (b.id === blockId ? serverBlock : b))
+                          .sort((a, b) => a.position - b.position),
+                      }
+                    : d,
+                ),
+              );
+            }
+          }
+          return response;
+        },
       );
+      return result;
     },
-    [socket, applyOptimistic],
+    [socket, applyOptimistic, setDays],
   );
 
   const deleteBlock = useCallback(
@@ -301,11 +381,12 @@ export function useTripSync({ socket, days, setDays }: UseTripSyncOptions) {
     async (
       blockId: string,
       updates: Record<string, unknown>,
-      baseUpdatedAt: string | undefined,
+      baseUpdatedAt?: string,
+      baseVersion?: number,
     ): Promise<{ ok: boolean; conflict?: boolean; theirs?: BlockData; error?: string }> => {
       const response = await emitWithAck('block:update', {
         blockId,
-        updatedAt: baseUpdatedAt,
+        ...(typeof baseVersion === 'number' ? { baseVersion } : { updatedAt: baseUpdatedAt }),
         ...updates,
       });
 
@@ -329,11 +410,20 @@ export function useTripSync({ socket, days, setDays }: UseTripSyncOptions) {
   );
 
   /**
-   * Forces an update, bypassing the last-write-wins timestamp check ("keep mine").
+   * Resolves a conflict ("keep mine" / "merge") using the latest server `version`
+   * so it still guards against a third concurrent edit while the dialog was open.
    */
   const forceUpdate = useCallback(
-    async (blockId: string, updates: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> => {
-      const response = await emitWithAck('block:update', { blockId, ...updates });
+    async (
+      blockId: string,
+      updates: Record<string, unknown>,
+      baseVersion?: number,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const response = await emitWithAck('block:update', {
+        blockId,
+        ...(typeof baseVersion === 'number' ? { baseVersion } : {}),
+        ...updates,
+      });
       if (response.ok && response.block) {
         setDays((prev) =>
           prev.map((day) => ({

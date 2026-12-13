@@ -1,51 +1,49 @@
 'use client';
 
-import { useRef, useCallback } from 'react';
+import { useCallback } from 'react';
 
 /**
  * Provides an optimistic update mechanism: applies a change immediately to local state,
  * then reverts if the server rejects the operation.
  *
- * Usage:
- *   const { applyOptimistic } = useOptimisticUpdate(setDays);
- *   applyOptimistic(
- *     (prev) => applyChange(prev),  // optimistic updater
- *     () => serverEmit(data),        // server action returning a promise
- *   );
+ * Uses per-invocation local snapshot capture (instead of a shared ref) so
+ * overlapping mutations cannot clobber each other's rollback state.
  */
 export function useOptimisticUpdate<T>(setState: React.Dispatch<React.SetStateAction<T>>) {
-  const snapshotRef = useRef<T | null>(null);
-
   const applyOptimistic = useCallback(
     async (
       optimisticUpdater: (prev: T) => T,
       serverAction: () => Promise<{ ok?: boolean; error?: string }>,
+      rollbackUpdater?: (prev: T, snapshot: T) => T,
     ): Promise<{ ok: boolean; error?: string }> => {
-      // Capture snapshot before applying optimistic change
       let snapshot: T | undefined;
+      let captured = false;
+
       setState((prev) => {
         snapshot = prev;
-        snapshotRef.current = prev;
+        captured = true;
         return optimisticUpdater(prev);
       });
+
+      const revert = () => {
+        if (!captured) return;
+        const capturedSnapshot = snapshot as T;
+        setState((prev) =>
+          rollbackUpdater ? rollbackUpdater(prev, capturedSnapshot) : capturedSnapshot,
+        );
+      };
 
       try {
         const response = await serverAction();
 
         if (!response.ok) {
-          // Revert to snapshot
-          if (snapshotRef.current !== null) {
-            setState(snapshotRef.current);
-          }
+          revert();
           return { ok: false, error: response.error };
         }
 
         return { ok: true };
-      } catch (err) {
-        // Revert on network failure
-        if (snapshotRef.current !== null) {
-          setState(snapshotRef.current);
-        }
+      } catch {
+        revert();
         return { ok: false, error: 'Network error' };
       }
     },

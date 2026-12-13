@@ -21,6 +21,7 @@ export interface BlockData {
   estimatedCost: number | null;
   currency: string;
   position: number;
+  version?: number;
   createdBy: string;
   lastEditedBy: string | null;
   updatedAt: string;

@@ -1,5 +1,6 @@
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import * as presenceService from '../services/presence.service.js';
+import { presenceEditingSchema } from '../validation/schemas.js';
 
 /**
  * Registers presence-related socket event handlers.
@@ -30,12 +31,21 @@ export function registerPresenceHandlers(io: SocketIOServer, socket: Socket) {
    * Broadcasts to the room so other users see the editing indicator.
    * Send { blockId: string | null } — null means stopped editing.
    */
-  socket.on('presence:editing', async (data: { blockId: string | null }) => {
+  socket.on('presence:editing', async (data: unknown) => {
     try {
       const tripId = socket.data.tripId as string | undefined;
       if (!tripId) return;
 
-      const blockId = data?.blockId ?? null;
+      const parsed = presenceEditingSchema.safeParse(data);
+      if (!parsed.success) {
+        socket.emit('trip:error', {
+          error: 'VALIDATION_ERROR',
+          message: 'Invalid presence:editing payload',
+        });
+        return;
+      }
+
+      const { blockId } = parsed.data;
 
       await presenceService.setEditing(tripId, userId, blockId);
 

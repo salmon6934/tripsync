@@ -73,6 +73,7 @@ CREATE TABLE trips (
     invite_code TEXT NOT NULL UNIQUE,
     cover_image_url TEXT,
     timezone TEXT,
+    currency TEXT NOT NULL DEFAULT 'INR',
     created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 ```
@@ -87,7 +88,8 @@ CREATE TABLE trip_members (
     trip_id UUID NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
     user_id UUID NOT NULL REFERENCES users(id),
     role TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
-    joined_at TIMESTAMP NOT NULL DEFAULT NOW()
+    joined_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    UNIQUE (trip_id, user_id)
 );
 ```
 
@@ -123,8 +125,9 @@ CREATE TABLE activity_blocks (
     longitude REAL,
     estimated_cost REAL,
     currency TEXT DEFAULT 'INR',
-    position REAL NOT NULL,
-    created_by UUID NOT NULL REFERENCES users(id),
+    position DOUBLE PRECISION NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_by UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     last_edited_by UUID REFERENCES users(id),
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMP NOT NULL DEFAULT NOW()

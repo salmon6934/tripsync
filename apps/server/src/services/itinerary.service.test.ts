@@ -27,14 +27,16 @@ const mockDeleteWhere = vi.fn(() => ({ returning: mockDeleteReturning }));
 const mockDeleteFrom = vi.fn(() => ({ where: mockDeleteWhere }));
 const mockDelete = vi.fn(() => mockDeleteFrom);
 
-vi.mock('../db/index.js', () => ({
-  db: {
+vi.mock('../db/index.js', () => {
+  const dbMock: any = {
     insert: (...args: any[]) => (mockInsert as any)(...args),
     select: (...args: any[]) => (mockSelect as any)(...args),
     update: (...args: any[]) => (mockUpdate as any)(...args),
     delete: (...args: any[]) => (mockDeleteFrom as any)(...args),
-  },
-}));
+  };
+  dbMock.transaction = (cb: any) => cb(dbMock);
+  return { db: dbMock };
+});
 
 vi.mock('../db/schema.js', () => ({
   days: { id: 'days.id', tripId: 'days.trip_id', date: 'days.date', dayNumber: 'days.day_number' },
@@ -200,7 +202,8 @@ describe('Itinerary Service', () => {
 
   describe('createBlock', () => {
     it('should create a block with position 1.0 when no existing blocks', async () => {
-      // Mock: select existing blocks in the day → empty
+      // Mock: day ownership check succeeds, then select existing blocks → empty
+      mockWhereResult.mockResolvedValueOnce([{ id: 'day-1' }]);
       mockOrderBy.mockResolvedValueOnce([]);
 
       const fakeBlock = {
@@ -225,7 +228,8 @@ describe('Itinerary Service', () => {
     });
 
     it('should append block after max position when blocks exist', async () => {
-      // Mock: existing blocks with max position 2.0
+      // Mock: day ownership check succeeds, existing blocks with max position 2.0
+      mockWhereResult.mockResolvedValueOnce([{ id: 'day-1' }]);
       mockOrderBy.mockResolvedValueOnce([{ position: 2.0 }, { position: 1.0 }]);
 
       const fakeBlock = {
@@ -247,7 +251,20 @@ describe('Itinerary Service', () => {
 
       expect(result).toEqual(fakeBlock);
       // Position should be calculatePosition(2.0, null) = 3.0
-      expect(result.position).toBe(3.0);
+      expect(result!.position).toBe(3.0);
+    });
+
+    it('should return null when day does not belong to trip', async () => {
+      mockWhereResult.mockResolvedValueOnce([]);
+
+      const result = await createBlock('foreign-day', 'trip-1', {
+        title: 'Cross-trip block',
+        category: 'activity',
+        dayId: 'foreign-day',
+      }, 'user-1');
+
+      expect(result).toBeNull();
+      expect(mockInsert).not.toHaveBeenCalled();
     });
   });
 
@@ -341,8 +358,10 @@ describe('Itinerary Service', () => {
         position: 1.0,
       };
 
-      // select existing block → thenable resolves via mockWhereResult
-      mockWhereResult.mockResolvedValueOnce([existingBlock]);
+      // 1) select existing block, 2) targetDay ownership check
+      mockWhereResult
+        .mockResolvedValueOnce([existingBlock])
+        .mockResolvedValueOnce([{ id: 'day-2' }]);
 
       const movedBlock = {
         ...existingBlock,
@@ -381,7 +400,9 @@ describe('Itinerary Service', () => {
         position: 3.0,
       };
 
-      mockWhereResult.mockResolvedValueOnce([existingBlock]);
+      mockWhereResult
+        .mockResolvedValueOnce([existingBlock])
+        .mockResolvedValueOnce([{ id: 'day-3' }]);
 
       const movedBlock = {
         ...existingBlock,
@@ -409,9 +430,11 @@ describe('Itinerary Service', () => {
       };
 
       // 1) select existing block
-      // 2) day-number lookup (source + target)
+      // 2) targetDay ownership check
+      // 3) day-number lookup (source + target)
       mockWhereResult
         .mockResolvedValueOnce([existingBlock])
+        .mockResolvedValueOnce([{ id: 'day-uuid-3' }])
         .mockResolvedValueOnce([
           { id: 'day-uuid-2', dayNumber: 2 },
           { id: 'day-uuid-3', dayNumber: 3 },
@@ -450,9 +473,11 @@ describe('Itinerary Service', () => {
       };
 
       // 1) select existing block succeeds
-      // 2) day-number lookup rejects → graceful fallback to ids
+      // 2) targetDay ownership check succeeds
+      // 3) day-number lookup rejects → graceful fallback to ids
       mockWhereResult
         .mockResolvedValueOnce([existingBlock])
+        .mockResolvedValueOnce([{ id: 'day-uuid-3' }])
         .mockRejectedValueOnce(new Error('db down'));
 
       const movedBlock = {
@@ -475,6 +500,26 @@ describe('Itinerary Service', () => {
         'block-1',
         { title: 'Museum Visit', fromDay: 'day-uuid-2', toDay: 'day-uuid-3' }
       );
+    });
+
+    it('should return null when target day does not belong to the trip', async () => {
+      const existingBlock = {
+        id: 'block-1',
+        dayId: 'day-1',
+        tripId: 'trip-1',
+        title: 'Museum',
+        category: 'activity',
+        position: 1.0,
+      };
+
+      mockWhereResult
+        .mockResolvedValueOnce([existingBlock])
+        .mockResolvedValueOnce([]);
+
+      const result = await moveBlock('block-1', 'foreign-day', 1.0, 'user-1', 'trip-1');
+
+      expect(result).toBeNull();
+      expect(mockUpdate).not.toHaveBeenCalled();
     });
   });
 

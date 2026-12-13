@@ -1,10 +1,10 @@
 'use client';
 
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { useSession } from 'next-auth/react';
 import { toast } from 'sonner';
-import { io, Socket } from 'socket.io-client';
 
+import { useSocket } from '@/hooks/useSocket';
 import { isNotificationsMuted, useNotificationMute } from '@/lib/notification-mute';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
@@ -34,7 +34,7 @@ export function useNotifications() {
   // Mute preference is shared across every hook that raises popup toasts, so
   // muting here silences all of them (see lib/notification-mute).
   const { muted, toggleMute } = useNotificationMute();
-  const socketRef = useRef<Socket | null>(null);
+  const { socket } = useSocket();
 
   // Fetch unread count from API
   const fetchUnreadCount = useCallback(async () => {
@@ -106,19 +106,11 @@ export function useNotifications() {
     }
   }, [token]);
 
-  // Setup Socket.io listener for real-time notifications
+  // Listen on the shared app-level socket for real-time notifications
   useEffect(() => {
-    if (!token) return;
+    if (!socket) return;
 
-    // Create a dedicated socket connection for notifications (user room)
-    const socket = io(API_URL, {
-      auth: { token },
-      transports: ['websocket', 'polling'],
-    });
-
-    socketRef.current = socket;
-
-    socket.on('notification:new', (notification: Notification) => {
+    function handleNotification(notification: Notification) {
       setNotifications((prev) => [notification, ...prev]);
       setUnreadCount((prev) => prev + 1);
 
@@ -129,13 +121,13 @@ export function useNotifications() {
           duration: 5000,
         });
       }
-    });
+    }
 
+    socket.on('notification:new', handleNotification);
     return () => {
-      socket.disconnect();
-      socketRef.current = null;
+      socket.off('notification:new', handleNotification);
     };
-  }, [token]);
+  }, [socket]);
 
   // Fetch initial data
   useEffect(() => {

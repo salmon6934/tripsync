@@ -7,6 +7,6 @@ export default defineConfig({
   dbCredentials: {
     url:
       process.env.DATABASE_URL ??
-      'postgresql://tripsync:tripsync_dev@localhost:5432/tripsync',
+      'postgresql://tripsync:tripsync_dev@localhost:5433/tripsync',
   },
 });

@@ -6,9 +6,11 @@ import {
   date,
   integer,
   real,
+  doublePrecision,
   boolean,
   jsonb,
   index,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 // ─── Users ───────────────────────────────────────────────────────────────────
@@ -40,11 +42,12 @@ export const trips = pgTable('trips', {
   startDate: date('start_date').notNull(),
   endDate: date('end_date').notNull(),
   createdBy: uuid('created_by')
-    .references(() => users.id, { onDelete: 'cascade' })
+    .references(() => users.id, { onDelete: 'restrict' })
     .notNull(),
   inviteCode: text('invite_code').notNull().unique(),
   coverImageUrl: text('cover_image_url'),
   timezone: text('timezone'),
+  currency: text('currency').default('INR').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -60,7 +63,9 @@ export const tripMembers = pgTable('trip_members', {
     .notNull(),
   role: text('role', { enum: ['owner', 'editor', 'viewer'] }).notNull(),
   joinedAt: timestamp('joined_at').defaultNow().notNull(),
-});
+}, (table) => [
+  uniqueIndex('trip_members_trip_user_idx').on(table.tripId, table.userId),
+]);
 
 // ─── Days ────────────────────────────────────────────────────────────────────
 
@@ -95,9 +100,10 @@ export const activityBlocks = pgTable('activity_blocks', {
   longitude: real('longitude'),
   estimatedCost: real('estimated_cost'),
   currency: text('currency').default('INR'),
-  position: real('position').notNull(),
+  position: doublePrecision('position').notNull(),
+  version: integer('version').default(1).notNull(),
   createdBy: uuid('created_by')
-    .references(() => users.id, { onDelete: 'cascade' })
+    .references(() => users.id, { onDelete: 'restrict' })
     .notNull(),
   lastEditedBy: uuid('last_edited_by').references(() => users.id),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -121,7 +127,7 @@ export const votes = pgTable('votes', {
     .notNull(),
   question: text('question').notNull(),
   createdBy: uuid('created_by')
-    .references(() => users.id, { onDelete: 'cascade' })
+    .references(() => users.id, { onDelete: 'restrict' })
     .notNull(),
   isResolved: boolean('is_resolved').default(false).notNull(),
   winningOptionId: uuid('winning_option_id'),
@@ -155,7 +161,9 @@ export const voteResponses = pgTable('vote_responses', {
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  uniqueIndex('vote_responses_vote_user_idx').on(table.voteId, table.userId),
+]);
 
 // ─── Expenses ────────────────────────────────────────────────────────────────
 
@@ -174,7 +182,7 @@ export const expenses = pgTable('expenses', {
   // Primary payer (single-payer convenience). Per-payer paid shares are
   // tracked on expense_splits.paid_minor for multi-payer support.
   paidBy: uuid('paid_by')
-    .references(() => users.id, { onDelete: 'cascade' })
+    .references(() => users.id, { onDelete: 'restrict' })
     .notNull(),
   splitType: text('split_type', {
     enum: ['equal', 'custom', 'percentage'],
@@ -214,10 +222,10 @@ export const settlements = pgTable('settlements', {
     .references(() => trips.id, { onDelete: 'cascade' })
     .notNull(),
   fromUserId: uuid('from_user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+    .references(() => users.id, { onDelete: 'restrict' })
     .notNull(),
   toUserId: uuid('to_user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
+    .references(() => users.id, { onDelete: 'restrict' })
     .notNull(),
   amountMinor: integer('amount_minor').notNull(),
   note: text('note'),
